@@ -1,0 +1,153 @@
+"""Windows controller regressions using temporary archives and a non-visible desktop."""
+
+import ctypes
+from ctypes import wintypes
+from pathlib import Path
+from queue import SimpleQueue
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest.mock import patch
+import uuid
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path[:0] = [str(ROOT), str(ROOT / "app")]
+from recorder import Recorder
+from runtime import Archive, current_status, write_json
+from windows import Hotkeys, Instance, kernel, user32
+
+
+class ControllerTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory()
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name).resolve()
+        self.messages = []
+        self.archive = Archive(self.root / "app", self.root / "data", self.messages.append)
+        self.day = self.archive.recordings / "2020-01-01"
+        self.day.mkdir()
+        self.file = self.day / "Example.mkv"
+        self.file.write_bytes(b"synthetic placeholder")
+        self.ready = self.file.with_suffix(".mkv.ready")
+        self.discard = self.file.with_suffix(".mkv.discard")
+
+    def test_completion_receipt_required(self):
+        with patch.object(self.archive, "start_worker") as start:
+            self.archive.tick(True)
+            start.assert_not_called()
+            self.ready.write_text("OBS stopped\nmic-only\n", encoding="utf-8")
+            self.archive.next_scan = 0
+            self.archive.tick(True)
+            start.assert_called_once_with(self.file, self.archive.transcripts / self.day.name / "Example.txt", "mic")
+
+    def test_recover_discard_and_exclude_conflicting_receipts(self):
+        self.ready.write_text("OBS stopped\nbrowser\n", encoding="utf-8")
+        self.discard.write_text("CallCapture F4 discard\n", encoding="utf-8")
+        with patch.object(self.archive, "start_worker") as start, self.assertLogs("callcapture", "ERROR"):
+            self.archive.tick(True)
+            start.assert_not_called()
+        self.assertTrue(self.file.is_file())
+        self.ready.unlink()
+        self.archive.process_discards()
+        self.assertFalse(self.file.exists())
+        self.assertFalse(self.discard.exists())
+
+    def test_retry_only_completed_recordings(self):
+        self.file.with_suffix(".mkv.failed").touch()
+        self.archive.retry()
+        self.assertTrue(self.file.with_suffix(".mkv.failed").is_file())
+        self.ready.write_text("OBS stopped\nbrowser\n", encoding="utf-8")
+        self.archive.retry()
+        self.assertFalse(self.file.with_suffix(".mkv.failed").exists())
+
+    def test_worker_pause_stops_real_descendant(self):
+        pid_file = self.root / "child.pid"
+        leaf = "import os,time,pathlib,sys; pathlib.Path(sys.argv[1]).write_text(str(os.getpid())); time.sleep(45)"
+        launcher = "import subprocess,sys; subprocess.run([sys.executable,'-c',sys.argv[1],sys.argv[2]])"
+        parent = subprocess.Popen([sys.executable, "-c", launcher, leaf, str(pid_file)],
+                                  creationflags=subprocess.CREATE_NO_WINDOW)
+        self.archive.worker = parent
+        self.addCleanup(self.archive.pause)
+        deadline = time.monotonic() + 5
+        while (not pid_file.exists() or not pid_file.read_text()) and time.monotonic() < deadline:
+            time.sleep(0.025)
+        kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+        kernel.OpenProcess.restype = wintypes.HANDLE
+        kernel.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
+        child = kernel.OpenProcess(0x100000, False, int(pid_file.read_text()))
+        self.assertTrue(child)
+        try:
+            self.assertEqual(kernel.WaitForSingleObject(child, 0), 258)
+            self.archive.pause()
+            self.assertIsNotNone(parent.poll())
+            self.assertEqual(kernel.WaitForSingleObject(child, 3000), 0)
+        finally:
+            kernel.CloseHandle(child)
+
+    def test_instance_gate_is_installation_scoped(self):
+        first, second, other = Instance(self.root), Instance(self.root), Instance(self.root / "other")
+        try:
+            self.assertTrue(first.first)
+            self.assertFalse(second.first)
+            self.assertTrue(other.first)
+        finally:
+            for instance in (first, second, other):
+                instance.close()
+
+    def test_stale_panel_status(self):
+        write_json(self.root / "ui-status.json", {"heartbeat": time.time() - 6, "phase": "idle"})
+        self.assertIsNone(current_status(self.root))
+
+    def test_pending_start_cancels_only_after_obs_confirms(self):
+        rec = Recorder(self.archive.home, self.archive.recordings, None, self.messages.append)
+        rec.control.mkdir()
+        rec.phase = "idle"
+        rec.bound = True
+        rec.dispatch("start", "mic")
+        rec.dispatch("discard", "mic")
+        self.assertTrue(rec.wait_discard)
+        self.assertEqual((rec.control / "obs.command").read_text().splitlines()[0], "start")
+        (rec.control / "obs.status").write_text("starting\n")
+        rec.tick("mic")
+        self.assertFalse(rec.wait_discard)
+        self.assertEqual((rec.control / "obs.command").read_text().splitlines()[0], "discard")
+
+    def test_hotkeys_dispatch_and_conflict_on_isolated_desktop(self):
+        # An invisible desktop owns these test registrations. The test never sends
+        # keystrokes to the input desktop or changes any other program's bindings.
+        user32.CreateDesktopW.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPVOID,
+                                          wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID)
+        user32.CreateDesktopW.restype = wintypes.HANDLE
+        user32.SetThreadDesktop.argtypes = (wintypes.HANDLE,)
+        user32.CloseDesktop.argtypes = (wintypes.HANDLE,)
+        desktop = user32.CreateDesktopW("CallCaptureTest" + uuid.uuid4().hex, None, None, 0, 0x1FF, None)
+        self.assertTrue(desktop)
+        self.addCleanup(user32.CloseDesktop, desktop)
+
+        class TestKeys(Hotkeys):
+            def run(self):
+                if not user32.SetThreadDesktop(desktop):
+                    self.error = str(ctypes.WinError(ctypes.get_last_error()))
+                    self.ready.set()
+                    return
+                super().run()
+
+        queue = SimpleQueue()
+        first = TestKeys(("F23", "F24"), queue)
+        self.addCleanup(first.close)
+        self.assertFalse(first.error)
+        conflict = TestKeys(("F22", "F24"), queue)
+        self.addCleanup(conflict.close)
+        self.assertIn("F24", conflict.error)
+        available = TestKeys(("F22", "F21"), queue)
+        self.addCleanup(available.close)
+        self.assertFalse(available.error)
+        for ident, expected in ((1, "toggle"), (2, "discard")):
+            self.assertTrue(user32.PostThreadMessageW(first.thread_id, 0x312, ident, 0))
+            self.assertEqual(queue.get(timeout=2), expected)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

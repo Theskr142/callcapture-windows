@@ -1,0 +1,206 @@
+"""Durable recording receipts, transcript recovery, and local controller messages."""
+
+import json
+import logging
+import os
+from pathlib import Path
+import re
+import subprocess
+import time
+import uuid
+
+from windows import delete_when_closed
+
+
+APP = Path(__file__).resolve().parent
+DAY = re.compile(r"\d{4}-\d{2}-\d{2}")
+log = logging.getLogger("callcapture")
+
+
+def atomic_text(path, value):
+    temporary = path.with_name(path.name + "." + uuid.uuid4().hex + ".tmp")
+    try:
+        temporary.write_text(value, encoding="utf-8")
+        for attempt in range(6):
+            try:
+                os.replace(temporary, path)
+                break
+            except PermissionError:
+                if attempt == 5:
+                    raise
+                time.sleep(0.01)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def write_json(path, data):
+    atomic_text(path, json.dumps(data, ensure_ascii=False))
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def current_status(home):
+    try:
+        status = read_json(home / "ui-status.json")
+        if time.time() - status["heartbeat"] > 5 or status["phase"] == "closed":
+            return None
+        return status
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+def send_action(home, action):
+    deadline = time.monotonic() + 6
+    status = current_status(home)
+    if status is None:
+        raise RuntimeError("No responding CallCapture panel at this installation.")
+    if action == "status":
+        return status
+    request_id = uuid.uuid4().hex
+    folder = home / "requests" / status["instance"]
+    response = folder / (request_id + ".result")
+    request = folder / (request_id + ".json")
+    write_json(request, {"action": action, "expires": time.time() + 5})
+    try:
+        while time.monotonic() < deadline:
+            if response.is_file():
+                result = read_json(response)
+                if not result["ok"]:
+                    raise RuntimeError(result["message"])
+                return result
+            time.sleep(0.05)
+        raise RuntimeError("The panel did not confirm the command. Check its status before retrying.")
+    finally:
+        request.unlink(missing_ok=True)
+        response.unlink(missing_ok=True)
+
+
+class Archive:
+    def __init__(self, home, data, notice):
+        self.home = home
+        self.recordings = (data / "Recordings").resolve()
+        self.transcripts = (data / "Transcripts").resolve()
+        self.notice = notice
+        self.worker = self.job = None
+        self.next_scan = 0
+        self.failed_count = 0
+        self.unreadable = set()
+        for folder in (self.recordings, self.transcripts, home / "logs"):
+            folder.mkdir(parents=True, exist_ok=True)
+
+    def files(self, suffix):
+        return sorted(self.recordings.glob("*/*.mkv." + suffix))
+
+    def paths(self, marker):
+        source = marker.with_suffix("")
+        target = self.transcripts / source.parent.name / (source.stem + ".txt")
+        # Validate the dated path and exclude redirected files or directories.
+        if (not DAY.fullmatch(source.parent.name) or source.suffix.lower() != ".mkv"
+                or any(p.resolve() != p for p in (marker, source, target))):
+            raise ValueError("Recording receipt points outside the dated archive")
+        return source, target
+
+    def inspect_error(self, marker):
+        if marker not in self.unreadable:
+            self.unreadable.add(marker)
+            log.exception("Unreadable or invalid recording receipt: %s", marker.name)
+            self.notice("A recording receipt needs review. See the application log.")
+
+    def process_discards(self):
+        for marker in self.files("discard"):
+            try:
+                source, target = self.paths(marker)
+                if (marker.read_text(encoding="utf-8").splitlines() != ["CallCapture F4 discard"]
+                        or source.with_suffix(".mkv.ready").exists() or target.exists()):
+                    raise ValueError("Conflicting discard receipt")
+                if delete_when_closed(source):
+                    marker.unlink()
+                    self.notice("Recording discarded.")
+            except (OSError, ValueError):
+                self.inspect_error(marker)
+
+    def finish_worker(self):
+        code = self.worker.poll()
+        if code is None:
+            return
+        source, target = self.job
+        self.worker = self.job = None
+        if code == 75:
+            self.next_scan = time.monotonic() + 4
+        elif code == 0 and target.is_file():
+            self.notice(f"Transcript ready · {target.name}")
+        elif source.exists():
+            atomic_text(source.with_suffix(".mkv.failed"), str(code))
+            self.notice("Transcription failed. Audio saved. Choose Retry transcripts to try again.")
+
+    def start_worker(self, source, target, mode):
+        python = self.home / "venv/Scripts/python.exe"
+        command = [str(python), str(APP / "worker.py"), "--input", str(source),
+                   "--output", str(target), "--model", str(self.home / "model"), "--mode", mode]
+        target.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            with (self.home / "logs/worker.log").open("ab") as output:
+                self.worker = subprocess.Popen(
+                    command, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
+                    creationflags=subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS)
+            self.job = source, target
+            self.notice(f"Transcribing · {source.stem}")
+        except OSError:
+            log.exception("Worker could not start")
+            atomic_text(source.with_suffix(".mkv.failed"), "launch failed")
+            self.notice("Transcription could not start. Check setup, then choose Retry transcripts.")
+
+    def tick(self, allow_discard):
+        if self.worker is not None:
+            self.finish_worker()
+        if time.monotonic() < self.next_scan:
+            return
+        self.next_scan = time.monotonic() + 2
+        if allow_discard:
+            self.process_discards()
+        self.failed_count = len(self.files("failed"))
+        if self.worker is not None:
+            return
+        for marker in self.files("ready"):
+            try:
+                source, target = self.paths(marker)
+                if (target.exists() or not source.is_file() or source.with_suffix(".mkv.failed").exists()
+                        or source.with_suffix(".mkv.discard").exists()):
+                    continue
+                lines = marker.read_text(encoding="utf-8").splitlines()
+                if lines not in (["OBS stopped", "browser"], ["OBS stopped", "mic-only"]):
+                    raise ValueError("Invalid recording completion receipt")
+                self.start_worker(source, target, "mic" if lines[1] == "mic-only" else "browser")
+                return
+            except (OSError, ValueError):
+                self.inspect_error(marker)
+
+    def retry(self):
+        count = 0
+        for marker in self.files("failed"):
+            try:
+                source, target = self.paths(marker)
+                if source.is_file() and not target.exists() and source.with_suffix(".mkv.ready").is_file():
+                    marker.unlink()
+                    count += 1
+            except (OSError, ValueError):
+                self.inspect_error(marker)
+        self.next_scan = 0
+        self.notice(f"Queued for retry · {count}")
+
+    def pause(self):
+        if self.worker is not None and self.worker.poll() is None:
+            # Windows venvs can start a redirector with the actual interpreter
+            # as its child. Use the PID of our still-open Popen handle and wait
+            # for its tree to exit before releasing the installation mutex.
+            terminate = Path(os.environ["SystemRoot"]) / "System32/taskkill.exe"
+            result = subprocess.run(
+                [str(terminate), "/PID", str(self.worker.pid), "/T", "/F"],
+                stdin=subprocess.DEVNULL, capture_output=True, timeout=10,
+                creationflags=subprocess.CREATE_NO_WINDOW)
+            if result.returncode != 0 and self.worker.poll() is None:
+                raise OSError("Could not pause this installation’s transcription worker.")
+            self.worker.wait(timeout=5)
+        self.worker = self.job = None
