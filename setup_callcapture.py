@@ -189,12 +189,24 @@ def remove_files(home):
     if (state.get("product"), state.get("schema"), state.get("home")) != ("CallCapture for Windows", 1, str(home)):
         raise ValueError("The installation marker does not match this folder.")
     # An orphaned private OBS can still own these files. Check before altering anything.
-    probe = "$p=Get-Process -Name obs64 -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $env:CC_OBS_EXE }; if ($p) { exit 3 }"
+    probe = (
+        "$ErrorActionPreference='Stop'\n"
+        "$processes = Get-Process | Where-Object ProcessName -eq 'obs64'\n"
+        "foreach ($process in $processes) {\n"
+        "    if ($process.HasExited) { continue }\n"
+        "    $path = $process.Path\n"
+        "    if ($path -eq $env:CC_OBS_EXE) { exit 3 }\n"
+        "    if (!$path -and !$process.HasExited) { throw 'OBS process path unavailable' }\n"
+        "}\n"
+        "exit 0"
+    )
     check = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", probe],
                            env=dict(os.environ, CC_OBS_EXE=str(home / "obs/bin/64bit/obs64.exe")),
                            creationflags=subprocess.CREATE_NO_WINDOW)
-    if check.returncode:
+    if check.returncode == 3:
         raise RuntimeError("Close this installation's OBS from its tray menu, then retry removal.")
+    if check.returncode:
+        raise RuntimeError("Could not check whether this installation's OBS is running. Retry removal.")
     package_files = json.loads((home / "package-files.json").read_text("utf-8"))
     owned_files = [checked_file(home, name) for name in package_files]
     for name in ("obs", "venv", "model", "Control", "requests", "logs", "app", "capture"):

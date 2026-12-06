@@ -13,6 +13,8 @@ jobs:
         with:
           python-version: '3.12'
           architecture: x64
+      - name: Verify installation and removal guards
+        run: python tests/audio_setup_guard.py -v
       - name: Build and exercise the installable ZIP
         shell: pwsh
         run: ./tests/windows-release.ps1 -TestStartMenu

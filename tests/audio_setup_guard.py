@@ -7,6 +7,8 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import shutil
+import subprocess
 import tempfile
 import unittest
 
@@ -90,6 +92,29 @@ class SetupGuards(unittest.TestCase):
         self.assertEqual(keep.read_text(), 'keep')
         self.assertEqual(archive.read_bytes(), b'synthetic stand-in')
         self.assertFalse((self.home / 'example.py').exists())
+
+    def test_only_this_installations_obs_blocks_removal(self):
+        self.installation()
+        owned = self.home / 'obs' / 'bin' / '64bit' / 'obs64.exe'
+        other = self.root / 'other' / 'obs64.exe'
+        for executable in (owned, other):
+            executable.parent.mkdir(parents=True)
+            shutil.copyfile(Path(os.environ['SystemRoot']) / 'System32' / 'sort.exe', executable)
+
+        # Both synthetic processes wait for EOF on their own input pipe.
+        with subprocess.Popen([other], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as unrelated:
+            try:
+                with subprocess.Popen([owned], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL) as recorder:
+                    try:
+                        with self.assertRaisesRegex(RuntimeError, 'Close this installation'):
+                            setup.remove(self.home)
+                        self.assertTrue((self.home / setup.MARKER).is_file())
+                    finally:
+                        recorder.communicate(timeout=10)
+                self.assertTrue(setup.remove(self.home))
+                self.assertIsNone(unrelated.poll())
+            finally:
+                unrelated.communicate(timeout=10)
 
     def test_normal_launch_state_allows_reinstall(self):
         self.installation()
