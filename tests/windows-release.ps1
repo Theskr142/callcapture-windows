@@ -8,15 +8,19 @@ $scratch = Join-Path ([IO.Path]::GetTempPath()) ('callcapture-packaged-' + [guid
 $appHome = Join-Path $scratch 'installed app'
 $unpacked = Join-Path $scratch 'unpacked'
 $session = Join-Path $scratch 'session'
-$archive = Join-Path $repo 'dist\CallCapture-for-Windows-0.1.0-x64.zip'
 New-Item -ItemType Directory -Path $scratch | Out-Null
 Write-Host "Temporary test folder: $scratch"
-& $Python (Join-Path $repo 'build.py')
+$buildOutput = @(& $Python (Join-Path $repo 'build.py'))
 Check-Native 'Release build'
+$buildOutput | Write-Host
+$buildResult = [regex]::Match([string]($buildOutput | Select-Object -Last 1), '^(?<digest>[0-9a-fA-F]{64}) +(?<archive>\S.*[.]zip)$')
+if (!$buildResult.Success) { throw 'Release build did not report its archive and SHA-256' }
+$archive = $buildResult.Groups['archive'].Value
+$reportedDigest = $buildResult.Groups['digest'].Value
 $expected = (Get-Content -LiteralPath "$archive.sha256" -Raw).Split(' ')[0]
-if ((Get-FileHash -LiteralPath $archive).Hash -ne $expected) { throw 'Archive digest mismatch' }
+if ($expected -ne $reportedDigest -or (Get-FileHash -LiteralPath $archive).Hash -ne $expected) { throw 'Archive digest mismatch' }
 Expand-Archive -LiteralPath $archive -DestinationPath $unpacked
-$bundle = Join-Path $unpacked 'CallCapture-for-Windows-0.1.0-x64'
+$bundle = Join-Path $unpacked ([IO.Path]::GetFileNameWithoutExtension($archive))
 $options = @()
 if ($TestStartMenu) { $options += '--shortcut' }
 & $Python -I (Join-Path $bundle 'setup_callcapture.py') install --yes --home $appHome @options
