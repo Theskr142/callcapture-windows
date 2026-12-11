@@ -41,6 +41,11 @@ class SoundCheck:
         self.folder = home / "SoundCheck"
         self.sample = None
         self.playing = False
+        self.cleanup_pending = False
+
+    @property
+    def can_discard(self):
+        return self.sample is not None or self.cleanup_pending
 
     def verify_folder(self):
         if self.folder.resolve() != self.folder:
@@ -53,9 +58,9 @@ class SoundCheck:
             self.playing = False
 
     def clear(self):
+        self.cleanup_pending = True
         self.stop_playback()
         self.verify_folder()
-        self.sample = None
         if self.folder.is_dir():
             for path in self.folder.iterdir():
                 if path.is_file() and path.resolve() == path and (
@@ -64,6 +69,8 @@ class SoundCheck:
                 ):
                     if not delete_when_closed(path):
                         raise OSError("The previous sound check is still open. Close it and try again.")
+        self.sample = None
+        self.cleanup_pending = False
 
     def finish(self):
         self.verify_folder()
@@ -88,7 +95,7 @@ class SoundCheck:
     def play(self):
         import winsound
         self.verify_folder()
-        if not self.sample or self.sample.resolve() != self.sample or not self.sample.is_file():
+        if self.cleanup_pending or not self.sample or self.sample.resolve() != self.sample or not self.sample.is_file():
             raise ValueError("Run a sound check first.")
         self.stop_playback()
         wave_path = self.folder / "Playback.wav"

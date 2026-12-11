@@ -19,6 +19,7 @@ def main():
     if not desktop or not user.SetThreadDesktop(desktop):
         raise ctypes.WinError(ctypes.get_last_error())
     import tkinter as tk
+    from tkinter import font, ttk
     from panel import MODES, Panel
 
     user.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
@@ -126,7 +127,44 @@ def main():
             assert events == ["select-app:example.exe", "select-mic:usb-mic-2", "mode-system",
                               "refresh-sources", "sound-check", "play-check"], events
 
-            state.update(phase="recording", sound_check=True, last_heard=(0, None))
+            # The live bars and last-heard labels also respond between calls.
+            state.update(phase="idle", mode="app", sound_check=False, elapsed=0, can_replay_check=False)
+            panel.set_expanded(False)
+            for levels, heard, labels in (((-9, -90), (0, None), ("Heard now", "Quiet")),
+                                          ((None, -3), (1, 0), ("Waiting", "Heard now"))):
+                state.update(levels=levels, last_heard=heard)
+                panel.update(state)
+                window.update()
+                assert tuple(label["text"] for label in panel.activity) == labels
+                assert panel.clock["text"] == "00:00" and panel.status["text"] == "Ready to record"
+                for (_, graph, fill), db in zip(panel.meters, levels):
+                    assert (graph.coords(fill)[2] > 0) == (db is not None and db > -60)
+            assert not panel.compact_discard_check.winfo_ismapped()
+
+            # Start, stop, and review a check in each view. The discard control keeps its
+            # complete label at every scale and always sends the check-specific command.
+            for phase in ("starting", "recording", "stopping", "idle"):
+                state.update(phase=phase, sound_check=phase != "idle", can_replay_check=phase == "idle")
+                panel.update(state)
+                for expanded in (False, True):
+                    panel.set_expanded(expanded)
+                    window.update()
+                    button = panel.settings_discard_check if expanded else panel.compact_discard_check
+                    assert button.winfo_ismapped() and str(button["state"]) == "normal", (scale, phase, expanded)
+                    assert button["text"] == "Discard sound check" and not panel.discard.winfo_ismapped()
+                    button_font = font.Font(root=window, font=ttk.Style(window).lookup(button["style"], "font"))
+                    assert button.winfo_width() > button_font.measure(button["text"]), (scale, button.winfo_width())
+                    assert bool(panel.settings_discard_check.winfo_ismapped()) == expanded
+                    assert bool(panel.compact_discard_check.winfo_ismapped()) != expanded
+                    assert_fits(window)
+                    button.invoke()
+                    assert events[-1] == "discard-check"
+            state.update(phase="idle", sound_check=False, can_discard_check=True, can_replay_check=False)
+            panel.update(state)
+            window.update()
+            assert panel.settings_discard_check.winfo_ismapped() and str(panel.play["state"]) == "disabled"
+            state.pop("can_discard_check")
+            state.update(phase="recording", sound_check=True, can_replay_check=False, last_heard=(0, None))
             title, _ = panel.update(state)
             window.update()
             assert panel.expanded and panel.check.winfo_ismapped(), "Recording a sound check closed Settings"

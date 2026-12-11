@@ -3,6 +3,7 @@ from pathlib import Path
 import json
 import os
 import subprocess
+import time
 import uuid
 
 
@@ -58,6 +59,16 @@ def read_sources(control):
 def refresh_sources(control):
     """Ask the connected OBS to refresh its catalogue on the next timer tick."""
     _write(Path(control) / "obs.refresh", "refresh\n")
+
+
+def request_preview(control, token, mode, mic_id, app_id):
+    """Renew the visible panel's meter lease without touching recording commands."""
+    wire_mode = {"app": "app", "mic": "mic-only", "system": "system", "off": "off"}[mode]
+    fields = (str(token), str(int(time.time())), wire_mode, mic_id, app_id)
+    if not fields[0].isascii() or not fields[0].isdigit() or any(
+            not isinstance(value, str) or any(c in value for c in "\r\n\0") for value in fields):
+        raise ValueError("Invalid meter preview selection.")
+    _write(Path(control) / "obs.preview", "\n".join(fields) + "\n")
 
 
 def prepare(obs_root, state_root, recordings, *, synthetic=None):
@@ -142,7 +153,8 @@ ChannelSetup=Stereo
                   "modules": {"scripts-tool": [{"path": script.as_posix(), "settings": settings}]}}
     _write(config / "basic/scenes/CallCapture.json", json.dumps(collection, ensure_ascii=False))
     for stale in ("obs.status", "obs.levels", "obs.command", "obs.ack", "obs.sources",
-                  "obs.refresh", "obs.health", "obs.purpose", "fixture-health.command"):
+                  "obs.refresh", "obs.health", "obs.purpose", "obs.preview", "obs.preview-levels",
+                  "fixture-health.command"):
         (control / stale).unlink(missing_ok=True)
 
 

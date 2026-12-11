@@ -42,6 +42,9 @@ class Recorder:
         self.app_id = ""
         self.checking = False
         self.heard_at = [None, None]
+        self.preview_selection = None
+        self.preview_token = ""
+        self.next_preview = 0
         self.warning = ""
         self.last_good_mic = self.last_sample = time.monotonic()
         self.last_read = time.monotonic()
@@ -64,6 +67,7 @@ class Recorder:
                 self.process = backend.launch(self.obs_root, self.home)
             self.bound = True
             self.phase = "booting"
+            self.preview_selection = None
             self.booted = time.monotonic()
         except Exception as error:
             log.exception("Could not connect to dedicated OBS")
@@ -100,6 +104,7 @@ class Recorder:
             check = action == "sound-check"
             self.message("check" if check else "start", mode)
             self.checking = check
+            self.levels = (None, None)
             self.heard_at = [None, None]
             self.phase = "starting"
         elif action == "save" and phase in ("recording", "save delayed"):
@@ -137,18 +142,56 @@ class Recorder:
         except (OSError, UnicodeError):
             return None
 
+    def read_peaks(self, first, second, now):
+        mic, call = int(first), int(second)
+        self.levels = tuple(None if db <= -99900 else db / 100 for db in (mic, call))
+        for index, level in enumerate(self.levels):
+            if level is not None and level >= -48:
+                self.heard_at[index] = now
+
+    def preview(self, mode, visible):
+        """While the idle panel is visible, meter the selected sources without arming a recording."""
+        ready = self.phase == "idle" or self.phase.startswith("error:")
+        selection = None
+        if ready and visible and self.bound and not self.quitting:
+            selection = (mode, self.microphone_id, self.app_id if mode == "app" else "")
+        if selection != self.preview_selection:
+            self.preview_token = str(time.time_ns())
+            self.preview_selection = selection
+            self.next_preview = 0
+            if selection:
+                self.levels = (None, None)
+                self.heard_at = [None, None]
+            if selection is None and self.bound and not self.quitting:
+                backend.request_preview(self.control, self.preview_token, "off", "", "")
+        if selection is None:
+            if self.phase != "recording":
+                self.levels = (None, None)
+                self.heard_at = [None, None]
+            return
+        now = time.monotonic()
+        if now >= self.next_preview:
+            backend.request_preview(self.control, self.preview_token, *selection)
+            self.next_preview = now + 1
+        text = self.fresh("obs.preview-levels")
+        try:
+            token, mic, call = text.split() if text else ()
+            if token == self.preview_token:
+                self.read_peaks(mic, call if mode != "mic" else "-99900", now)
+                return
+        except ValueError:
+            pass
+        self.levels = (None, None)
+
     def meter(self, now, mode):
         text = self.fresh("obs.levels")
         try:
             first, second, source_mode = text.split() if text else ()
-            self.levels = tuple(None if int(db) <= -99900 else int(db) / 100 for db in (first, second))
             self.meter_mode = {"mic-only": "mic", "browser": "app", "app": "app", "system": "system"}[source_mode]
+            self.read_peaks(first, second, now)
         except (ValueError, KeyError):
             self.levels = (None, None)
         mic, call = self.levels
-        for index, level in enumerate(self.levels):
-            if level is not None and level >= -48:
-                self.heard_at[index] = now
         health = self.fresh("obs.health")
         if health in SOURCE_WARNINGS:
             self.warning = SOURCE_WARNINGS[health]
@@ -239,6 +282,5 @@ class Recorder:
         elif reported == "idle" or reported.startswith("error:"):
             self.checking = False
             self.started = self.meter_mode = None
-            self.levels = (None, None)
             self.warning = ""
             self.active_path.unlink(missing_ok=True)

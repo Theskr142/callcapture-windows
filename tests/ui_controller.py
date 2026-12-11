@@ -16,7 +16,8 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "app")]
 from recorder import Recorder
 from runtime import Archive, current_status, send_action, write_json
-from soundcheck import check_result
+from main import Controller
+from soundcheck import SoundCheck, check_result
 from windows import Hotkeys, Instance, kernel, user32
 
 
@@ -51,6 +52,53 @@ class ControllerTests(unittest.TestCase):
             self.archive.tick(True)
             start.assert_called_once_with(self.file, self.archive.transcripts / self.day.name / "Example.txt", "mic")
 
+    def test_sound_check_discard_at_stop_and_after_playback_never_discards_a_call(self):
+        controller = Controller.__new__(Controller)
+        controller.mode = "mic"
+        controller.notice = self.messages.append
+        rec = controller.recorder = Recorder(self.archive.home, self.archive.recordings, None, controller.notice)
+        rec.control.mkdir()
+        rec.bound = True
+        check = controller.check = SoundCheck(self.archive.home)
+        check.folder.mkdir()
+        clip = check.folder / "Check-test.mkv"
+        marker = clip.with_suffix(".mkv.check")
+        playback = check.folder / "Playback.wav"
+        status = rec.control / "obs.status"
+        controller.saw_check = rec.checking = True
+        controller.discarding_check = False
+        rec.phase = "stopping"
+        stop = rec.pending = ("stop", "55", time.monotonic() + 7)
+        status.write_text("recording\n")
+        controller.dispatch("discard-check")
+        controller.dispatch("discard-check")
+        self.assertTrue(controller.discarding_check)
+        self.assertEqual(rec.pending, stop)
+        self.assertFalse((rec.control / "obs.command").exists())
+
+        status.write_text("idle\n")
+        (rec.control / "obs.ack").write_text("55\n")
+        for action in ("discard-check", "discard"):
+            with self.subTest(action=action):
+                for path in (clip, marker, playback):
+                    path.write_bytes(b"synthetic sound check")
+                check.sample = clip
+                controller.dispatch(action)
+                self.assertFalse(any(check.folder.iterdir()))
+                self.assertIsNone(check.sample)
+                self.assertIn("Sound check discarded.", self.messages)
+                self.assertFalse(controller.saw_check or controller.discarding_check)
+                self.assertTrue(self.file.is_file())
+
+        # A stale click on Discard sound check arriving during a new regular call
+        # must never send a generic discard to OBS.
+        status.write_text("recording\n")
+        (rec.control / "obs.purpose").write_text("recording\n")
+        with self.assertRaises(ValueError):
+            controller.dispatch("discard-check")
+        self.assertFalse((rec.control / "obs.command").exists())
+        self.assertTrue(self.file.is_file())
+
     def test_legacy_and_new_recording_receipts_route_to_worker(self):
         target = self.archive.transcripts / self.day.name / "Example.txt"
         for fields in (["browser"], ["system"], ["app", "calls.exe"]):
@@ -59,6 +107,48 @@ class ControllerTests(unittest.TestCase):
                 self.archive.next_scan = 0
                 self.archive.tick(True)
                 start.assert_called_once_with(self.file, target, *fields)
+
+    def test_locked_sound_check_stays_discardable_and_source_change_clears_it(self):
+        controller = Controller.__new__(Controller)
+        controller.mode = "mic"
+        controller.settings = {}
+        controller.settings_path = self.archive.home / "preferences.json"
+        controller.notice = self.messages.append
+        rec = controller.recorder = Recorder(self.archive.home, self.archive.recordings, None, controller.notice)
+        rec.phase = "idle"
+        check = controller.check = SoundCheck(self.archive.home)
+        check.folder.mkdir()
+        clip = check.folder / "Check-sample.mkv"
+        clip.write_bytes(b"temporary check")
+        check.sample = clip
+        with clip.open("rb"):
+            with self.assertRaises(OSError):
+                controller.change_source("mode-system")
+            self.assertTrue(check.can_discard and check.cleanup_pending)
+            self.assertEqual(check.sample, clip)
+            self.assertEqual(controller.mode, "mic")
+            self.assertFalse(controller.settings_path.exists())
+
+            # A check discarded during OBS shutdown has no playable sample yet.
+            check.sample = None
+            controller.saw_check = controller.discarding_check = True
+            controller.finish_sound_check()
+            self.assertTrue(check.can_discard)
+            self.assertFalse(controller.saw_check or controller.discarding_check)
+            self.assertIn("Could not discard", self.messages[-1])
+        controller.dispatch("discard-check")
+        self.assertFalse(check.can_discard or check.cleanup_pending or clip.exists())
+
+        clip.write_bytes(b"another check")
+        check.sample = clip
+        (check.folder / "Playback.wav").write_bytes(b"temporary mix")
+        (check.folder / "keep.txt").write_text("unrelated file")
+        controller.change_source("mode-system")
+        self.assertEqual(controller.mode, "system")
+        self.assertFalse(check.can_discard)
+        self.assertEqual([p.name for p in check.folder.iterdir()], ["keep.txt"])
+        self.assertTrue(self.file.is_file())
+        self.assertFalse(self.ready.exists())
 
     def test_health_reports_disconnects_separately_from_silence(self):
         recorder = Recorder(self.archive.home, self.archive.recordings, None, self.messages.append)
@@ -73,6 +163,30 @@ class ControllerTests(unittest.TestCase):
                 if health == "ok":
                     self.assertFalse(recorder.warning)
                 self.assertEqual(recorder.heard_at, [None, None])
+
+    def test_idle_preview_ignores_stale_source_levels_and_releases_on_hide(self):
+        rec = Recorder(self.archive.home, self.archive.recordings, None, self.messages.append)
+        rec.control.mkdir()
+        rec.phase, rec.bound = "idle", True
+        rec.preview("app", True)
+        first = rec.preview_token
+        levels = rec.control / "obs.preview-levels"
+        levels.write_text(f"{first} -1000 -2100\n")
+        rec.preview("app", True)
+        self.assertEqual(rec.levels, (-10, -21))
+        rec.microphone_id = "next-device"
+        rec.preview("mic", True)
+        self.assertNotEqual(rec.preview_token, first)
+        self.assertEqual(rec.levels, (None, None))
+        self.assertEqual(rec.heard_at, [None, None])
+        levels.write_text(f"{rec.preview_token} -300 -500\n")
+        rec.preview("mic", True)
+        self.assertEqual(rec.levels, (-3, None))
+        rec.preview("mic", False)
+        self.assertEqual((rec.control / "obs.preview").read_text().splitlines()[2], "off")
+        self.assertEqual(rec.levels, (None, None))
+        self.assertFalse((rec.control / "obs.command").exists())
+        self.assertFalse(rec.active_path.exists())
 
     def test_recover_discard_and_exclude_conflicting_receipts(self):
         self.ready.write_text("OBS stopped\nbrowser\n", encoding="utf-8")

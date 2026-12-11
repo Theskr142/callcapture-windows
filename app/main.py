@@ -144,14 +144,16 @@ class Controller:
 
     def change_source(self, action):
         self.require_idle()
+        mode = self.mode
+        app_id = self.recorder.app_id
+        mic_id = self.recorder.microphone_id
         if action.startswith("mode-"):
             mode = action.removeprefix("mode-")
             if mode == "browser":
-                self.recorder.app_id = "firefox.exe"
+                app_id = "firefox.exe"
                 mode = "app"
             if mode not in ("app", "mic", "system"):
                 raise ValueError("Unknown capture mode.")
-            self.mode = mode
         else:
             kind, _, identifier = action.partition(":")
             apps = kind == "select-app"
@@ -159,11 +161,14 @@ class Controller:
             if not any(item["id"] == identifier for item in choices):
                 raise ValueError("That source is unavailable. Refresh the list and choose again.")
             if apps:
-                self.recorder.app_id = identifier
+                app_id = identifier
             else:
-                self.recorder.microphone_id = identifier
-        self.check.stop_playback()
-        self.check.sample = None
+                mic_id = identifier
+        self.check.clear()
+        self.saw_check = self.discarding_check = False
+        self.mode = mode
+        self.recorder.app_id = app_id
+        self.recorder.microphone_id = mic_id
         self.last_notice = ""
         self.settings.update(mode=self.mode, app_id=self.recorder.app_id,
                              microphone_id=self.recorder.microphone_id)
@@ -171,17 +176,19 @@ class Controller:
 
     def dispatch(self, action):
         if action in ("toggle", "start", "save", "discard", "discard-check", "sound-check"):
-            if action == "discard" and (self.recorder.checking or self.saw_check):
+            rec = self.recorder
+            rec.tick(self.mode)
+            ready = rec.phase == "idle" or rec.phase.startswith("error:")
+            if action == "discard" and (rec.checking or ready and (self.saw_check or self.check.can_discard)):
                 action = "discard-check"
-            self.recorder.tick(self.mode)
             if action == "discard-check":
-                rec = self.recorder
-                if ((rec.phase == "idle" or rec.phase.startswith("error:")) and not rec.pending
-                        and (self.check.sample or self.saw_check)):
+                if ready and not rec.pending and (self.check.can_discard or self.saw_check):
                     self.check.clear()
                     self.saw_check = self.discarding_check = False
                     self.notice("Sound check discarded.")
                     return
+                if rec.checking and self.discarding_check and (rec.pending or rec.phase == "discarding"):
+                    return  # A second click can arrive before the panel refreshes.
                 if rec.checking and rec.pending and rec.pending[0] == "stop":
                     # Finish closing the MKV before erasing it. Never overwrite the pending Save.
                     self.discarding_check = True
@@ -266,8 +273,9 @@ class Controller:
         return {**self.catalog, "phase": rec.phase, "mode": rec.meter_mode or self.mode,
                 "app_id": rec.app_id, "microphone_id": rec.microphone_id,
                 "can_start": not self.source_problem(), "sound_check": rec.checking,
-                "can_replay_check": self.check.sample is not None,
-                "last_heard": [None if t is None or rec.phase != "recording" else int(now - t)
+                "can_replay_check": self.check.sample is not None and not self.check.cleanup_pending,
+                "can_discard_check": self.check.can_discard,
+                "last_heard": [None if t is None else int(now - t)
                                for t in rec.heard_at],
                 "levels": rec.levels, "warning": rec.warning,
                 "elapsed": max(0, int(time.time() - rec.started)) if rec.started else 0,
@@ -278,6 +286,19 @@ class Controller:
                 "tray_visible": bool(self.tray and self.tray.icon.visible),
                 "panel_visible": self.window.state() != "withdrawn", "instance": self.instance,
                 "pid": os.getpid()}
+
+    def finish_sound_check(self):
+        self.saw_check = False
+        if not self.discarding_check and self.check.finish():
+            self.notice(self.check.result(self.mode))
+            return
+        self.discarding_check = False
+        try:
+            self.check.clear()
+        except (OSError, ValueError) as error:
+            self.notice(f"Could not discard the sound check. {error}")
+        else:
+            self.notice("Sound check discarded.")
 
     def poll(self):
         try:
@@ -290,13 +311,7 @@ class Controller:
             if rec.checking:
                 self.saw_check = True
             elif self.saw_check and rec.phase == "idle":
-                self.saw_check = False
-                if not self.discarding_check and self.check.finish():
-                    self.notice(self.check.result(self.mode))
-                else:
-                    self.check.clear()
-                    self.notice("Sound check discarded.")
-                self.discarding_check = False
+                self.finish_sound_check()
             elif rec.phase.startswith("error:"):
                 self.saw_check = False
             if rec.warning != self.reported_warning:
@@ -321,6 +336,7 @@ class Controller:
                 self.quit_check = now + 0.5
             if not self.recorder.quitting and not self.done:
                 self.archive.tick(self.recorder.phase in ("idle", "offline") or self.recorder.phase.startswith("error:"))
+            rec.preview(self.mode, self.window.state() in ("normal", "zoomed"))
             state = self.state()
             title, _ = self.panel.update(state)
             if self.tray:

@@ -158,6 +158,10 @@ class Panel:
                         font=("Segoe UI", 10, "bold"), padding=(13, 7))
         style.map("Start.TButton", background=[("disabled", "#d5dedd"), ("active", "#15574f")],
                   foreground=[("disabled", "#526563")])
+        style.configure("DiscardCheck.TButton", background="#f7d5d0", foreground="#682d27",
+                        font=("Segoe UI", 10, "bold"), padding=(10, 5))
+        style.map("DiscardCheck.TButton", background=[("disabled", "#d5dedd"), ("active", "#f6beb6")],
+                  foreground=[("disabled", "#526563")])
         style.configure("TCheckbutton", background=PAPER, foreground=INK, font=("Segoe UI", 9))
         style.map("TCheckbutton", background=[("active", PAPER)])
 
@@ -198,10 +202,14 @@ class Panel:
         self.primary = ttk.Button(buttons, text="Start", width=6, style="Start.TButton",
                                   state="disabled", command=lambda: command("toggle"))
         self.primary.pack(side="left")
-        self.discard_check = False
         self.discard = ttk.Button(buttons, text="Discard", width=9, state="disabled",
-                                  command=lambda: command("discard-check" if self.discard_check else "discard"))
+                                  command=lambda: command("discard"))
         self.discard.pack(side="left", padx=(5, 0))
+        self.has_check = False
+        def discard_check_button(parent):
+            return ttk.Button(parent, text="Discard sound check", style="DiscardCheck.TButton",
+                              command=lambda: command("discard-check"))
+        self.compact_discard_check = discard_check_button(buttons)
         self.settings_button = ttk.Button(buttons, text="Settings", width=8,
                                           command=lambda: self.set_expanded(not self.expanded))
         self.settings_button.pack(side="right", padx=(8, 0))
@@ -224,9 +232,14 @@ class Panel:
         self.app = SourcePicker(selector, 2, "Call app", "Choose a running app",
                                 lambda source: command("select-app:" + source))
 
-        self.scope = tk.Label(body, bg=PAPER, fg=MUTED, wraplength="3.8i", justify="left",
+        scope_row = tk.Frame(body, bg=PAPER)
+        scope_row.pack(fill="x", pady=(4, 6))
+        self.refresh = ttk.Button(scope_row, text="Refresh sources", state="disabled",
+                                  command=lambda: command("refresh-sources"))
+        self.refresh.pack(side="right", padx=(8, 0))
+        self.scope = tk.Label(scope_row, bg=PAPER, fg=MUTED, wraplength="2.7i", justify="left",
                               anchor="w", font=("Segoe UI", 9))
-        self.scope.pack(fill="x", pady=(4, 5))
+        self.scope.pack(side="left", fill="x", expand=True)
         check_row = tk.Frame(body, bg=PAPER)
         check_row.pack(fill="x")
         self.check = ttk.Button(check_row, text="Sound check (10 s)", state="disabled",
@@ -235,9 +248,7 @@ class Panel:
         self.play = ttk.Button(check_row, text="Play check", state="disabled",
                                command=lambda: command("play-check"))
         self.play.pack(side="left", padx=(5, 0))
-        self.refresh = ttk.Button(check_row, text="Refresh sources", state="disabled",
-                                  command=lambda: command("refresh-sources"))
-        self.refresh.pack(side="right", padx=(5, 0))
+        self.settings_discard_check = discard_check_button(check_row)
 
         self.detail = tk.Label(body, text="", bg=PAPER, fg=MUTED, wraplength="3.8i",
                                justify="left", anchor="w", font=("Segoe UI", 9))
@@ -288,6 +299,21 @@ class Panel:
             self.settings_frame.pack_forget()
             self.settings_button.focus_set()
         self.settings_button.configure(text="Done" if expanded else "Settings")
+        self.place_discard()
+
+    def place_discard(self):
+        if self.has_check:
+            self.discard.pack_forget()
+            if self.expanded:
+                self.compact_discard_check.pack_forget()
+                self.settings_discard_check.pack(side="left", padx=(5, 0))
+            else:
+                self.settings_discard_check.pack_forget()
+                self.compact_discard_check.pack(side="left", after=self.primary, padx=(5, 0))
+        else:
+            self.compact_discard_check.pack_forget()
+            self.settings_discard_check.pack_forget()
+            self.discard.pack(side="left", after=self.primary, padx=(5, 0))
 
     def show(self, *, activate=True):
         if activate or not self.checking:
@@ -349,13 +375,14 @@ class Panel:
         else:
             detail = ""
         notice = state["last_notice"]
+        can_discard_check = state.get("can_discard_check", state["can_replay_check"])
         if state["worker_pid"] and not notice:
             notice = "Transcribing the saved recording locally…"
         elif not notice and state["failed_count"]:
             notice = f"{state['failed_count']} failed transcript(s). Use More → Retry transcripts."
         key = (phase, title, mode, detail, notice, tuple(state["hotkeys"]), color, state["modes"],
                state["apps"], state["app_id"], state["microphones"], state["microphone_id"], self.checking,
-               can_start, state["can_replay_check"], state.get("output_label"))
+               can_start, state["can_replay_check"], can_discard_check, state.get("output_label"))
         if self.render_key != key:
             self.status.configure(text=title, fg=color)
             if mode == "app":
@@ -374,11 +401,15 @@ class Panel:
             can_record = ready and can_start
             self.primary.configure(text="Save" if saving and not self.checking else "Start",
                                    state="normal" if not self.checking and (can_record or saving) else "disabled")
-            self.discard_check = self.checking or ready and state["can_replay_check"]
-            can_discard = (phase in ("recording", "starting", "discard delayed", "save delayed")
-                           or self.discard_check and (ready or phase == "stopping"))
-            self.discard.configure(text="Discard check" if self.discard_check else "Discard",
-                                   state="normal" if can_discard else "disabled")
+            has_check = self.checking or ready and can_discard_check
+            if self.has_check != has_check:
+                self.has_check = has_check
+                self.place_discard()
+            can_discard = phase in ("recording", "starting", "discard delayed", "save delayed")
+            self.discard.configure(state="normal" if can_discard and not has_check else "disabled")
+            check_state = "normal" if has_check and (can_discard or ready or phase == "stopping") else "disabled"
+            self.compact_discard_check.configure(state=check_state)
+            self.settings_discard_check.configure(state=check_state)
             self.available_modes = [m for m in state["modes"] if m in MODES]
             self.mode.configure(state="readonly" if ready and self.available_modes else "disabled",
                                 values=[MODES[m] for m in self.available_modes])
@@ -412,7 +443,11 @@ class Panel:
             graph.coords(fill, 0, 0, round(graph.winfo_width() * fraction), 7)
             if off:
                 activity = "Off"
-            elif phase != "recording":
+            elif ready and db is None:
+                activity = "Waiting"
+            elif ready and heard is None:
+                activity = "Quiet"
+            elif not ready and phase != "recording":
                 activity = "—"
             elif heard is None:
                 activity = "Not heard yet"

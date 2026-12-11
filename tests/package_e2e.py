@@ -171,9 +171,10 @@ def assert_taskbar_group(hwnd, home):
 
 
 class InstalledPanel:
-    def __init__(self, home, scratch, desktop_name, desktop):
+    def __init__(self, home, scratch, desktop_name, desktop, hotkeys=("F5", "F4")):
         self.home, self.scratch = home, scratch
         self.desktop_name, self.desktop = desktop_name, desktop
+        self.hotkeys = hotkeys
         self.job = self.proc = self.app_handle = None
         self.pid = None
         self.instance = None
@@ -186,7 +187,7 @@ class InstalledPanel:
         limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         checked(set_job(self.job, 9, c.byref(limits), c.sizeof(limits)))
         args = [str(pythonw), str(self.home / "app/main.py"), "--home", str(self.home),
-                "--data", str(self.scratch / "archive"), "--hotkeys", "F5,F4"]
+                "--data", str(self.scratch / "archive"), "--hotkeys", ",".join(self.hotkeys)]
         if fixtures:
             args += ["--fixture-mic", str(self.scratch / "media/microphone.wav"),
                      "--fixture-call", str(self.scratch / "media/call.wav")]
@@ -226,11 +227,11 @@ class InstalledPanel:
                     close(handle)
             return False
         state = until(own_ready, "fresh installed panel and dedicated OBS", 65)
-        assert state["hotkeys"] == ["F5", "F4"] and state["panel_visible"], state
+        assert state["hotkeys"] == list(self.hotkeys) and state["panel_visible"], state
         self.hwnd = until(self.window, "the installed status window on the private desktop")
         assert_window_icons(self.hwnd)
         assert_taskbar_group(self.hwnd, self.home)
-        print("PASS installed panel and dedicated OBS ready; F5/F4 registered on the private desktop;",
+        print(f"PASS installed panel and dedicated OBS ready; {'/'.join(self.hotkeys)} registered on private desktop;",
               f"tray_visible={state['tray_visible']}", flush=True)
 
     def window(self):
@@ -279,7 +280,7 @@ class InstalledPanel:
             more = checked(thread_first(snap, c.byref(entry)))
             while more:
                 if entry.pid == self.pid:
-                    vk = 0x74 if hotkey_id == 1 else 0x73
+                    vk = 0x6f + int(self.hotkeys[hotkey_id - 1][1:])
                     delivered += bool(post_thread(entry.tid, 0x312, hotkey_id, vk << 16))
                 entry.size = c.sizeof(entry)
                 more = thread_next(snap, c.byref(entry))
@@ -308,7 +309,7 @@ class InstalledPanel:
         self.press(1)
         self.phase("recording")
         if mode == "app":
-            until(lambda: self.status().get("panel_visible"), "F5 restores the recording panel from the tray")
+            until(lambda: self.status().get("panel_visible"), "start shortcut restores the panel from the tray")
             try:
                 self.action("mode-system")
             except RuntimeError as error:
@@ -338,7 +339,7 @@ class InstalledPanel:
         self.phase("idle")
         if mode == "app":
             self.fixture_health("ok")
-        print("PASS F5 start/save; live meters and timer in", mode, flush=True)
+        print(f"PASS {self.hotkeys[0]} start/save; live meters and timer in", mode, flush=True)
 
     def stop(self, interrupt=False):
         if interrupt:
@@ -379,7 +380,13 @@ def exercise_live_picker(app):
                     "Add-Type -TypeDefinition $env:CC_QA_SOURCE -ReferencedAssemblies System.Windows.Forms "
                     "-OutputAssembly $env:CC_QA_PROGRAM -OutputType WindowsApplication"],
                    env=env, check=True, creationflags=subprocess.CREATE_NO_WINDOW)
+    # A visible, idle panel meters its *selected* sources. Keep this discovery test
+    # off the host's real audio devices, including during its initial launch.
+    (app.home / "preferences.json").write_text(json.dumps({
+        "mode": "app", "microphone_id": "unavailable-qa-microphone", "app_id": "",
+    }), encoding="utf-8")
     app.start(fixtures=False)
+    app.hide_to_tray()
     si = Startup(cb=c.sizeof(Startup), desktop=app.desktop_name)
     pi = ProcessInfo()
     command = c.create_unicode_buffer(subprocess.list2cmdline([str(program)]))
@@ -410,9 +417,83 @@ def exercise_live_picker(app):
         close(pi.process)
 
 
+def expect_idle_levels(app, mode, expected):
+    """Observe independent speech, silence, or absent sources from the actual OBS preview."""
+    missing = set(expected)
+    def observed():
+        state = app.status()
+        if not state or state["mode"] != mode:
+            return False
+        assert state["phase"] == "idle" and state["elapsed"] == 0, state
+        assert not state["sound_check"] and not state["worker_pid"]
+        levels = tuple(None if db is None else db > -48 for db in state["levels"])
+        if levels in missing:
+            for audible, age in zip(levels, state["last_heard"]):
+                if audible:
+                    assert age is not None and age <= 1, (levels, state["last_heard"])
+            missing.remove(levels)
+        return not missing
+    until(observed, f"{mode} idle microphone/call patterns {expected}", 35)
+
+
+def exercise_idle_meters(app, data):
+    # The two looping files speak at different times. Both bars rising together
+    # (for example from a copy of the mixed signal) cannot satisfy these patterns.
+    expect_idle_levels(app, "app", [(True, False), (False, True), (False, False)])
+    app.fixture_health("app-missing")
+    until(lambda: app.status().get("can_start") is False, "selected app disconnected")
+    expect_idle_levels(app, "app", [(True, None)])
+    app.fixture_health("mic-missing")
+    expect_idle_levels(app, "app", [(None, True)])
+    assert app.status()["microphone_id"] == "fixture-mic"
+    try:
+        app.action("start")
+    except RuntimeError as error:
+        assert "available microphone" in str(error), str(error)
+    else:
+        raise AssertionError("Missing microphone silently fell back to another input.")
+    app.fixture_health("ok")
+    until(lambda: app.status().get("can_start"), "restored synthetic microphone")
+    app.action("mode-system")
+    expect_idle_levels(app, "system", [(True, False), (False, True)])
+    app.action("mode-mic")
+    expect_idle_levels(app, "mic", [(True, None), (False, None)])
+    app.hide_to_tray()
+    until(lambda: app.status().get("levels") == [None, None]
+          and not (app.home / "Control/obs.preview-levels").exists(), "hidden panel releases preview")
+    app.action("show")
+    expect_idle_levels(app, "mic", [(True, None)])
+    app.action("mode-app")
+    until(lambda: app.status().get("mode") == "app" and app.status().get("can_start"), "ready for an app call")
+    assert not (app.home / "active.json").exists()
+    assert not any(path.is_file() for path in data.rglob("*")), "Idle meters created archive files."
+    assert not any(path.is_file() for path in (app.home / "SoundCheck").glob("*"))
+    print("PASS live idle levels on all three routes; missing sources independent; hiding releases inputs; no files",
+          flush=True)
+
+
+def assert_check_cleared(app, data):
+    def cleared():
+        state = app.status()
+        return (state.get("phase") == "idle" and not state["sound_check"] and not state["can_replay_check"]
+                and not any((app.home / "SoundCheck").glob("*")))
+    until(cleared, "sound-check sample, playback and receipts to be discarded")
+    assert not any(path.is_file() for path in data.rglob("*"))
+
+
 def exercise_sound_check(app, media, data):
     import winsound
 
+    for use_hotkey in (False, True):
+        app.action("sound-check")
+        app.phase("recording")
+        assert app.status()["sound_check"]
+        if use_hotkey:
+            app.press(2)
+        else:
+            app.action("discard-check")
+        assert_check_cleared(app, data)
+    print(f"PASS Discard sound check and {app.hotkeys[1]} both clear an active check with an empty archive", flush=True)
     app.action("sound-check")
     until(lambda: app.status().get("sound_check") and app.status().get("phase") == "recording",
           "temporary sound check recording")
@@ -438,14 +519,12 @@ def exercise_sound_check(app, media, data):
         score, start, _ = match(playback, samples_from_wav(media / (name + ".wav")))
         assert score > 0.75 and abs(start - CUES[name][0]) < 1.75, (name, score, start)
     app.action("discard-check")
-    until(lambda: not app.status().get("can_replay_check"), "completed check discarded")
-    assert not any((app.home / "SoundCheck").iterdir())
-    assert not any(path.is_file() for path in data.rglob("*"))
-    print("PASS sound check stopped automatically; replayed PCM contains both phrases; no archive or transcript",
+    assert_check_cleared(app, data)
+    print("PASS automatic sound check, both phrases in playback, discard of completed sample and playback",
           flush=True)
 
 
-def exercise(home, scratch):
+def exercise(home, scratch, hotkeys=("F5", "F4")):
     home, scratch = home.resolve(), scratch.resolve()
     if not (home / ".callcapture-install.json").is_file() or home == (Path(os.environ["LOCALAPPDATA"]) / "CallCapture for Windows").resolve():
         raise ValueError("Supply an independently installed test copy, outside the normal application home.")
@@ -459,7 +538,7 @@ def exercise(home, scratch):
     data = scratch / "archive"
     name = "CallCapturePackageTest" + uuid.uuid4().hex
     desktop = checked(create_desktop(name, None, None, 0, 0x1FF, None))
-    app = InstalledPanel(home, scratch, name, desktop)
+    app = InstalledPanel(home, scratch, name, desktop, hotkeys)
     try:
         exercise_live_picker(app)
         app.start()
@@ -477,18 +556,7 @@ def exercise(home, scratch):
         app.action("select-mic:fixture-mic")
         until(lambda: app.status().get("app_id") == "synthetic-call.exe"
               and app.status().get("microphone_id") == "fixture-mic", "selected synthetic sources")
-        app.fixture_health("mic-missing")
-        until(lambda: app.status().get("can_start") is False, "disconnected selected microphone")
-        try:
-            app.action("start")
-        except RuntimeError as error:
-            assert "available microphone" in str(error), str(error)
-        else:
-            raise AssertionError("Missing microphone silently fell back to another input.")
-        assert app.status()["microphone_id"] == "fixture-mic" and not any(data.rglob("*.mkv"))
-        app.fixture_health("ok")
-        until(lambda: app.status().get("can_start"), "restored synthetic microphone")
-        print("PASS unplugged selected microphone blocks start; reconnect restores selection", flush=True)
+        exercise_idle_meters(app, data)
         exercise_sound_check(app, media, data)
         sources = []
         for mode in ("app", "system", "mic"):
@@ -518,7 +586,7 @@ def exercise(home, scratch):
         until(lambda: not discarded.exists() and not discarded.with_suffix(".mkv.discard").exists(),
               "removal of discarded media")
         assert {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in data.rglob("*") if p.is_file()} == original
-        print("PASS F4 discard; all three saved calls and transcripts still match their hashes", flush=True)
+        print(f"PASS {app.hotkeys[1]} discard; three saved calls and transcripts still match their hashes", flush=True)
         app.stop()
         print("PASS graceful quit; synthetic package end-to-end verified", flush=True)
     finally:
@@ -530,5 +598,6 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--home", type=Path, required=True)
     parser.add_argument("--scratch", type=Path, required=True)
+    parser.add_argument("--spare-hotkeys", action="store_true", help="Use F21/F22 when the daily recorder owns F5/F4.")
     args = parser.parse_args()
-    exercise(args.home, args.scratch)
+    exercise(args.home, args.scratch, ("F21", "F22") if args.spare_hotkeys else ("F5", "F4"))

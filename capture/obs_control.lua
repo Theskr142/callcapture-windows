@@ -25,6 +25,7 @@ local start_error
 local last_mic_stamp
 local last_mic_data = 0
 local waiting_for_live_audio = false
+local preview, preview_route
 
 local function write(path, text)
     return meters.cc_write(path, text, #text) ~= 0
@@ -159,11 +160,14 @@ end
 local function clear_sources()
     if meters then meters.meter_stop() end
     meters.cc_remove(control .. "obs.levels")
+    meters.cc_remove(control .. "obs.preview-levels")
     for channel, source in pairs(sources) do
         obs.obs_set_output_source(channel, nil)
         obs.obs_source_release(source)
     end
     sources = {}
+    preview_route = nil
+    last_mic_stamp, last_mic_data = nil, 0
 end
 
 local function add_source(channel, kind, name, mixers, values)
@@ -186,9 +190,27 @@ local function add_source(channel, kind, name, mixers, values)
     return true
 end
 
-local function capture_sources(enabled)
+local function add_input(channel, mode, id, meter_only)
+    -- The volume meter attaches to the source itself. Preview sources feed
+    -- zero output mixes, so idle audio cannot enter a recording or playback.
+    local mixers = meter_only and 0 or (channel == 3 and 3 or 5)
+    if fixture_mic then
+        local mic = channel == 3
+        return add_source(channel, "ffmpeg_source", mic and "Synthetic microphone" or "Synthetic call", mixers,
+                          {is_local_file=true, local_file=mic and fixture_mic or fixture_call,
+                           looping=meter_only, restart_on_activate=true})
+    elseif channel == 3 then
+        return add_source(channel, "wasapi_input_capture", "Call microphone", mixers, {device_id=id})
+    elseif mode == "system" then
+        return add_source(channel, "wasapi_output_capture", "Computer audio", mixers, {device_id=id})
+    else
+        return add_source(channel, "wasapi_process_output_capture", "Selected app audio", mixers,
+                          {window="CallCapture unused:CallCapture unused:" .. id, priority=2})
+    end
+end
+
+local function capture_sources()
     clear_sources()
-    if not enabled then return true end
     refresh_catalogue()
     if microphone_id == "default" then microphone_id = catalogue.default_mic end
     if recording_mode == "system" then output_id = catalogue.default_output end
@@ -200,25 +222,57 @@ local function capture_sources(enabled)
         start_error = messages[missing]
         return false
     end
-    if fixture_mic then
-        local function media(channel, name, mixers, path)
-            return add_source(channel, "ffmpeg_source", name, mixers,
-                              {is_local_file=true, local_file=path, looping=false, restart_on_activate=true})
+    local remote = recording_mode == "system" and output_id or (catalogue.apps or {})[app_id]
+    return add_input(3, recording_mode, microphone_id, false) and
+           (recording_mode == "mic-only" or add_input(1, recording_mode, remote, false))
+end
+
+local function poll_preview()
+    local buffer = ffi.new("char[8192]")
+    local size = meters.cc_read(control .. "obs.preview", buffer, 8192)
+    local now = obs.os_gettime_ns()
+    if size > 0 then
+        local text = ffi.string(buffer, size):gsub("\r", "")
+        local token, issued, mode, mic, app =
+            text:match("^(%d+)\n(%d+)\n([%a-]+)\n([^\n]*)\n([^\n]*)\n$")
+        if issued and math.abs(os.time() - tonumber(issued)) <= 3 then
+            if mode == "app" or mode == "system" or mode == "mic-only" then
+                preview = {token=token, mode=mode, mic=mic, app=app, expires=now + 5000000000}
+            elseif mode == "off" then
+                preview = nil
+            end
         end
-        return media(3, "Synthetic microphone", 3, fixture_mic) and
-               (recording_mode == "mic-only" or media(1, "Synthetic call", 5, fixture_call))
     end
-    local remote = true
-    if recording_mode == "app" or recording_mode == "browser" then
-        local executable = catalogue.apps[app_id]
-        remote = add_source(1, "wasapi_process_output_capture", "Selected app audio", 5,
-                            {window = "CallCapture unused:CallCapture unused:" .. executable, priority = 2})
-    elseif recording_mode == "system" then
-        remote = add_source(1, "wasapi_output_capture", "Computer audio", 5, {device_id=output_id})
+    if preview and now >= preview.expires then preview = nil end
+    if not preview or (phase ~= "idle" and not phase:match("^error:")) then
+        if preview_route then clear_sources() end
+        return
     end
-    local microphone = add_source(3, "wasapi_input_capture", "Call microphone", 3,
-                                  {device_id = microphone_id})
-    return remote and microphone
+    -- Preview each available source independently. A missing call app still
+    -- permits the user to check the microphone before selecting another app.
+    local mic = preview.mic
+    if mic == "default" then mic = catalogue.default_mic end
+    if not (catalogue.microphones or {})[mic] then mic = nil end
+    local remote
+    if preview.mode == "app" then
+        remote = (catalogue.apps or {})[preview.app]
+    elseif preview.mode == "system" and (catalogue.outputs or {})[catalogue.default_output] then
+        remote = catalogue.default_output
+    end
+    if not preview_route or preview_route.mode ~= preview.mode or preview_route.mic ~= mic or
+       preview_route.remote ~= remote or (preview_route.retry and now >= preview_route.retry) then
+        clear_sources()
+        preview_route = {mode=preview.mode, mic=mic, remote=remote}
+        local mic_ok = not mic or add_input(3, preview.mode, mic, true)
+        local remote_ok = not remote or add_input(1, preview.mode, remote, true)
+        if not mic_ok or not remote_ok then preview_route.retry = now + 3000000000 end
+        meters.meter_start()
+    end
+    local left = meters.meter_peak(0)
+    if not mic_has_data() then left = -99900 end
+    local right = meters.meter_peak(1)
+    if preview.mode == "app" and sources[1] and not fixture_mic and not app_connected() then right = -99900 end
+    write(control .. "obs.preview-levels", string.format("%s %d %d\n", preview.token, left, right))
 end
 
 local function recording_path()
@@ -279,11 +333,12 @@ end
 
 local function event(e)
     if e == obs.OBS_FRONTEND_EVENT_FINISHED_LOADING then
-        capture_sources(false)
+        clear_sources()
         for channel = 1, 6 do obs.obs_set_output_source(channel, nil) end
         phase = "idle"
     elseif e == obs.OBS_FRONTEND_EVENT_RECORDING_STARTING then
         if not requested then
+            if preview_route then clear_sources() end
             reset_session()
             start_error = "Start recording from CallCapture so the microphone can be checked."
         end
@@ -310,7 +365,7 @@ local function event(e)
         -- Only request_stop() confirms an intentional CallCapture Save. A
         -- spontaneous stop or an OBS exit leaves the MKV for manual review.
     elseif e == obs.OBS_FRONTEND_EVENT_RECORDING_STOPPED then
-        capture_sources(false)
+        clear_sources()
         local output = obs.obs_frontend_get_recording_output()
         local err = output and obs.obs_output_get_last_error(output)
         if output then obs.obs_output_release(output) end
@@ -346,6 +401,7 @@ local function poll()
         end
     end
     if changed or ticks % 24 == 1 then refresh_catalogue() end
+    poll_preview()
     if check_started and live and not stopping and obs.os_gettime_ns() - check_started >= 10000000000 then
         request_stop()
     end
@@ -366,7 +422,7 @@ local function poll()
     elseif (phase == "starting" or (discard and requested and not live)) and os.time() - started_at > 8
        and not obs.obs_frontend_recording_active() then
         local issue = health()
-        capture_sources(false)
+        clear_sources()
         if preparing and (issue == "app-unconnected" or issue == "app-missing") then
             phase = "error: Could not connect to the selected call app. Reopen it or choose another."
         elseif preparing then phase = "error: No audio from the selected microphone. Check Windows input."
@@ -377,7 +433,7 @@ local function poll()
             phase = discard and "discard delayed" or "save delayed"
         else
             -- The file may still be closing. Never queue an unconfirmed save.
-            capture_sources(false)
+            clear_sources()
             phase = "stop unconfirmed"
             stop_since = nil
         end
@@ -413,9 +469,11 @@ local function poll()
         end
     end
     if command == "quit" and not live and not preparing and not requested and not obs.obs_frontend_recording_active() then
+        preview = nil
+        if preview_route then clear_sources() end
         meters.cc_exit()
     elseif command == "discard" and preparing then
-        capture_sources(false)
+        clear_sources()
         preparing = false
         phase = "idle"
     elseif command == "discard" and waiting_for_live_audio then
@@ -437,12 +495,12 @@ local function poll()
         microphone_id = input_id ~= "" and input_id or "default"
         app_id = requested_mode == "browser" and "firefox.exe" or selection
         recording_mode = requested_mode
-        if capture_sources(true) then
+        if capture_sources() then
             choose_destination()
             preparing = true
             phase = "starting"
         else
-            capture_sources(false)
+            clear_sources()
             phase = "error: " .. (start_error or "Could not create OBS audio sources")
         end
     end
@@ -507,7 +565,7 @@ end
 
 function script_unload()
     if not meters then return end
-    capture_sources(false)
+    clear_sources()
     obs.timer_remove(poll)
     obs.obs_frontend_remove_event_callback(event)
     meters.cc_remove(control .. "obs.status")

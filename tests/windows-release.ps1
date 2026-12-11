@@ -1,4 +1,4 @@
-param([string]$Python = 'python', [switch]$TestStartMenu, [string]$ObsArchive)
+param([string]$Python = 'python', [switch]$TestStartMenu, [string]$ObsArchive, [switch]$SpareHotkeys)
 $ErrorActionPreference = 'Stop'
 function Check-Native([string]$Operation) {
     if ($LASTEXITCODE -ne 0) { throw "$Operation failed ($LASTEXITCODE)" }
@@ -10,13 +10,15 @@ $unpacked = Join-Path $scratch 'unpacked'
 $session = Join-Path $scratch 'session'
 New-Item -ItemType Directory -Path $scratch | Out-Null
 Write-Host "Temporary test folder: $scratch"
-$buildResult = & $Python (Join-Path $repo 'build.py')
+$buildOutput = @(& $Python (Join-Path $repo 'build.py'))
 Check-Native 'Release build'
-if ($buildResult -notmatch '^[a-f0-9]{64}  (.+\.zip)$') { throw "Unexpected build result: $buildResult" }
-$archive = (Get-Item -LiteralPath $Matches[1]).FullName
-Write-Host $buildResult
+$buildOutput | Write-Host
+$buildResult = [regex]::Match([string]($buildOutput | Select-Object -Last 1), '^(?<digest>[0-9a-fA-F]{64}) +(?<archive>\S.*[.]zip)$')
+if (!$buildResult.Success) { throw 'Release build did not report its archive and SHA-256' }
+$archive = $buildResult.Groups['archive'].Value
+$reportedDigest = $buildResult.Groups['digest'].Value
 $expected = (Get-Content -LiteralPath "$archive.sha256" -Raw).Split(' ')[0]
-if ((Get-FileHash -LiteralPath $archive).Hash -ne $expected) { throw 'Archive digest mismatch' }
+if ($expected -ne $reportedDigest -or (Get-FileHash -LiteralPath $archive).Hash -ne $expected) { throw 'Archive digest mismatch' }
 Expand-Archive -LiteralPath $archive -DestinationPath $unpacked
 $bundle = Join-Path $unpacked ([IO.Path]::GetFileNameWithoutExtension($archive))
 $options = @()
@@ -47,7 +49,9 @@ Check-Native 'Installed dependencies'
 Check-Native 'Controller, receipt and source health regressions'
 & $installedPython (Join-Path $repo 'tests\ui_layout.py')
 Check-Native 'Panel layout, selectors and sound check controls'
-& $installedPython (Join-Path $repo 'tests\package_e2e.py') --home $appHome --scratch $session
+$keyOptions = @()
+if ($SpareHotkeys) { $keyOptions += '--spare-hotkeys' }
+& $installedPython (Join-Path $repo 'tests\package_e2e.py') --home $appHome --scratch $session @keyOptions
 Check-Native 'Packaged end-to-end synthetic calls'
 $archiveRoot = Join-Path $session 'archive'
 $savedCalls = @(Get-ChildItem -LiteralPath $archiveRoot -Recurse -File -Filter '*.mkv')
