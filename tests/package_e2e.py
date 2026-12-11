@@ -140,6 +140,36 @@ def assert_window_icons(hwnd):
             delete_object(info.mask)
 
 
+def assert_taskbar_group(hwnd, home):
+    # Read the properties Explorer sees from outside the packaged process.
+    # Long fixture paths can exceed the optional shell relaunch command's limit.
+    sys.path.insert(0, str(home / "app"))
+    try:
+        import windows
+    finally:
+        sys.path.pop(0)
+    expected = {"ID": "CallCapture.Windows.Recorder", "RelaunchDisplayNameResource": "CallCapture for Windows",
+                "RelaunchIconResource": str(home / "app/CallCapture.ico") + ",0"}
+    with windows._shell_apartment():
+        store = windows.PropertyStore()
+        windows.shell.SHGetPropertyStoreForWindow(hwnd, windows.PROPERTY_STORE_ID, c.byref(store))
+        read = c.WINFUNCTYPE(c.HRESULT, windows.PropertyStore, c.POINTER(windows.PropertyKey),
+                             c.POINTER(windows.StringProperty))(store.contents[5])
+        release = c.WINFUNCTYPE(w.ULONG, windows.PropertyStore)(store.contents[2])
+        try:
+            for name, text in expected.items():
+                key = windows.PropertyKey()
+                windows.property_key("System.AppUserModel." + name, c.byref(key))
+                value = windows.StringProperty()
+                read(store, c.byref(key), c.byref(value))
+                try:
+                    assert value.type == 31 and value.value == text, (name, value.type, value.value)
+                finally:
+                    c.OleDLL("ole32").PropVariantClear(c.byref(value))
+        finally:
+            release(store)
+
+
 class InstalledPanel:
     def __init__(self, home, scratch, desktop_name, desktop):
         self.home, self.scratch = home, scratch
@@ -199,6 +229,7 @@ class InstalledPanel:
         assert state["hotkeys"] == ["F5", "F4"] and state["panel_visible"], state
         self.hwnd = until(self.window, "the installed status window on the private desktop")
         assert_window_icons(self.hwnd)
+        assert_taskbar_group(self.hwnd, self.home)
         print("PASS installed panel and dedicated OBS ready; F5/F4 registered on the private desktop;",
               f"tray_visible={state['tray_visible']}", flush=True)
 
