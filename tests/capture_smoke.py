@@ -2,6 +2,7 @@
 import argparse
 from array import array
 from pathlib import Path
+import hashlib
 import math
 import os
 import sys
@@ -72,6 +73,10 @@ def exercise(root, archive):
                 return current == mode and int(left) > -6000 and (
                     int(right) > -6000 if mode == "browser" else int(right) == -99900)
             waitfor(has_levels, f"live meters in {mode}")
+            if action == "discard":
+                # A delayed sound-check shortcut must never stop a normal call.
+                command("discard-check", mode)
+                phase("recording")
             time.sleep(2.1)
             command(action, mode)
             phase("idle")
@@ -82,6 +87,21 @@ def exercise(root, archive):
         markers = sorted(p.read_text().strip() for p in recordings.glob("*/*.ready"))
         assert markers == ["OBS stopped\nbrowser", "OBS stopped\nmic-only"], markers
         assert len(list(recordings.glob("*/*.discard"))) == 1
+        def archive_hashes():
+            return {path: hashlib.sha256(path.read_bytes()).digest()
+                    for path in recordings.glob("*/*") if path.is_file()}
+        saved_hashes = archive_hashes()
+        command("check", "browser")
+        phase("recording")
+        phase("idle")  # Intentionally let the ten-second timer win the race.
+        complete, = (root / "SoundCheck").glob("Check-*.mkv.check")
+        check_media = complete.with_suffix("")
+        assert check_media.stat().st_size > 1024
+        command("discard-check", "browser")
+        assert check_media.with_suffix(".mkv.discard").read_text().strip() == "CallCapture F4 discard"
+        assert not complete.exists()
+        assert archive_hashes() == saved_hashes
+        print("PASS late check discard after auto-stop; saved calls and receipts intact", flush=True)
         # OBS releases media-source file handles asynchronously.
         def disconnect():
             mic.rename(root / "disconnected-fixture.wav")

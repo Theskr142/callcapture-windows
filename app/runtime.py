@@ -135,10 +135,12 @@ class Archive:
             atomic_text(source.with_suffix(".mkv.failed"), str(code))
             self.notice("Transcription failed. Audio saved. Choose Retry transcripts to try again.")
 
-    def start_worker(self, source, target, mode):
+    def start_worker(self, source, target, mode, app_name=None):
         python = self.home / "venv/Scripts/python.exe"
         command = [str(python), str(APP / "worker.py"), "--input", str(source),
                    "--output", str(target), "--model", str(self.home / "model"), "--mode", mode]
+        if app_name:
+            command.append("--app-name=" + app_name)
         target.parent.mkdir(parents=True, exist_ok=True)
         try:
             with (self.home / "logs/worker.log").open("ab") as output:
@@ -170,9 +172,12 @@ class Archive:
                         or source.with_suffix(".mkv.discard").exists()):
                     continue
                 lines = marker.read_text(encoding="utf-8").splitlines()
-                if lines not in (["OBS stopped", "browser"], ["OBS stopped", "mic-only"]):
+                if (len(lines) not in (2, 3) or lines[0] != "OBS stopped"
+                        or lines[1] not in ("browser", "app", "system", "mic-only")
+                        or len(lines) == 3 and (lines[1] != "app" or not lines[2].isprintable()
+                                               or len(lines[2]) > 260)):
                     raise ValueError("Invalid recording completion receipt")
-                self.start_worker(source, target, "mic" if lines[1] == "mic-only" else "browser")
+                self.start_worker(source, target, "mic" if lines[1] == "mic-only" else lines[1], *lines[2:])
                 return
             except (OSError, ValueError):
                 self.inspect_error(marker)

@@ -209,7 +209,7 @@ def remove_files(home):
         raise RuntimeError("Could not check whether this installation's OBS is running. Retry removal.")
     package_files = json.loads((home / "package-files.json").read_text("utf-8"))
     owned_files = [checked_file(home, name) for name in package_files]
-    for name in ("obs", "venv", "model", "Control", "requests", "logs", "app", "capture"):
+    for name in ("obs", "venv", "model", "Control", "SoundCheck", "requests", "logs", "app", "capture"):
         if (home / name).resolve() != home / name:
             raise ValueError(f"The {name} folder was redirected. Restore the original installation layout.")
     if state["shortcut"]:
@@ -220,6 +220,15 @@ def remove_files(home):
             shutil.rmtree(child)
     for path in owned_files:
         path.unlink(missing_ok=True)
+    checks = home / "SoundCheck"
+    if checks.is_dir():
+        for path in checks.iterdir():
+            if path.is_file() and path.resolve() == path and (
+                    path.name == "Playback.wav" or path.match("Playback-*.wav")
+                    or re.fullmatch(r"Check-.*\.mkv(?:\.(?:check|discard))?", path.name)):
+                path.unlink()
+        if not any(checks.iterdir()):
+            checks.rmdir()
     for name in ("preferences.json", "ui-status.json", "capture-session.json", "active.json",
                  "logs/worker.log", "logs/application.log", "logs/application.log.1", "logs/application.log.2"):
         checked_file(home, name).unlink(missing_ok=True)

@@ -65,7 +65,7 @@ __declspec(dllexport) void meter_start(void)
     if (!get_output || !release_source || !create_meter || !attach_meter || !add_callback || !destroy_meter)
         return;
 
-    const unsigned outputs[CALL_CHANNELS] = {3, 1}; /* Mic, Firefox */
+    const unsigned outputs[CALL_CHANNELS] = {3, 1}; /* Microphone, call audio */
     for (unsigned i = 0; i < CALL_CHANNELS; ++i) {
         void *source = get_output(outputs[i]);
         if (!source)
@@ -100,9 +100,9 @@ static wchar_t *wide(const char *text)
     return p;
 }
 
-/* Freeze the Windows console-role capture endpoint at Start. The GUIDs name
+/* Freeze the Windows console-role endpoint at Start. The GUIDs name
    Microsoft COM interfaces; individual device identifiers are never embedded. */
-__declspec(dllexport) int cc_default_microphone(char *out, int capacity)
+static int default_endpoint(EDataFlow flow, char *out, int capacity)
 {
     static const GUID enumerator_class =
         {0xbcde0395, 0xe52f, 0x467c, {0x8e,0x3d,0xc4,0x57,0x92,0x91,0x69,0x2e}};
@@ -116,7 +116,7 @@ __declspec(dllexport) int cc_default_microphone(char *out, int capacity)
     int written = 0;
     if (SUCCEEDED(CoCreateInstance(&enumerator_class, NULL, CLSCTX_INPROC_SERVER,
                                    &enumerator_iid, (void **)&enumerator)) &&
-        SUCCEEDED(IMMDeviceEnumerator_GetDefaultAudioEndpoint(enumerator, eCapture, eConsole, &device)) &&
+        SUCCEEDED(IMMDeviceEnumerator_GetDefaultAudioEndpoint(enumerator, flow, eConsole, &device)) &&
         SUCCEEDED(IMMDevice_GetId(device, &identifier))) {
         written = WideCharToMultiByte(CP_UTF8, 0, identifier, -1, out, capacity, NULL, NULL);
     }
@@ -125,6 +125,16 @@ __declspec(dllexport) int cc_default_microphone(char *out, int capacity)
     if (enumerator) IMMDeviceEnumerator_Release(enumerator);
     if (SUCCEEDED(init)) CoUninitialize();
     return written;
+}
+
+__declspec(dllexport) int cc_default_microphone(char *out, int capacity)
+{
+    return default_endpoint(eCapture, out, capacity);
+}
+
+__declspec(dllexport) int cc_default_output(char *out, int capacity)
+{
+    return default_endpoint(eRender, out, capacity);
 }
 
 __declspec(dllexport) int cc_read(const char *name, char *out, unsigned capacity)

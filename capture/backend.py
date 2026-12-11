@@ -6,6 +6,11 @@ import subprocess
 import uuid
 
 
+_APP_NAMES = {"chrome.exe": "Google Chrome", "msedge.exe": "Microsoft Edge",
+              "firefox.exe": "Mozilla Firefox", "ms-teams.exe": "Microsoft Teams",
+              "teams.exe": "Microsoft Teams", "zoom.exe": "Zoom Workplace"}
+
+
 def _dedicated(obs_root, state_root):
     root = Path(obs_root).resolve()
     if root != Path(state_root).resolve() / "obs" or Path(obs_root).is_symlink():
@@ -25,6 +30,36 @@ def _write(path, value):
     temporary.replace(path)
 
 
+def read_sources(control):
+    """Read the catalogue produced by this instance's installed capture plugins.
+
+    Do not guess device IDs from labels. Two headsets can have the same name.
+    The app ID is an executable name; window titles never enter the catalogue.
+    """
+    result = {"apps": [], "microphones": [], "modes": [], "output_label": None}
+    try:
+        rows = (Path(control) / "obs.sources").read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        return result
+    for line in rows:
+        columns = line.split("\t")
+        if len(columns) == 2 and columns[0] == "mode" and columns[1] in ("app", "system", "mic"):
+            result["modes"].append(columns[1])
+        elif len(columns) == 2 and columns[0] == "output":
+            result["output_label"] = columns[1]
+        elif len(columns) == 3 and columns[0] in ("apps", "microphones"):
+            group, identifier, label = columns
+            if group == "apps" and identifier in _APP_NAMES:
+                label = f"{_APP_NAMES[identifier]} ({label})"
+            result[group].append({"id": identifier, "label": label})
+    return result
+
+
+def refresh_sources(control):
+    """Ask the connected OBS to refresh its catalogue on the next timer tick."""
+    _write(Path(control) / "obs.refresh", "refresh\n")
+
+
 def prepare(obs_root, state_root, recordings, *, synthetic=None):
     """Prepare while OBS is stopped. Synthetic WAVs replace *both* live inputs."""
     _dedicated(obs_root, state_root)
@@ -37,7 +72,11 @@ def prepare(obs_root, state_root, recordings, *, synthetic=None):
     for requirement in (script, script.with_name("meter_bridge.dll")):
         if not requirement.is_file():
             raise FileNotFoundError(requirement)
-    settings = {"control_directory": control.as_posix()}
+    check_directory = Path(state_root).resolve() / "SoundCheck"
+    check_directory.mkdir(exist_ok=True)
+    settings = {"control_directory": control.as_posix(),
+                "recordings_directory": recordings.as_posix(),
+                "check_directory": check_directory.as_posix()}
     if synthetic is not None:
         mic, call = (Path(item).resolve(strict=True) for item in synthetic)
         if any(not p.is_file() or p.suffix.lower() != ".wav" for p in (mic, call)):
@@ -79,7 +118,7 @@ RecTracks=7
 RecSplitFile=false
 Track1Name=Call mix
 Track2Name=Microphone
-Track3Name=Firefox
+Track3Name=Call audio
 Track1Bitrate=128
 Track2Bitrate=128
 Track3Bitrate=128
@@ -102,7 +141,8 @@ ChannelSetup=Stereo
                   "sources": [scene], "groups": [], "version": 2,
                   "modules": {"scripts-tool": [{"path": script.as_posix(), "settings": settings}]}}
     _write(config / "basic/scenes/CallCapture.json", json.dumps(collection, ensure_ascii=False))
-    for stale in ("obs.status", "obs.levels", "obs.command", "obs.ack"):
+    for stale in ("obs.status", "obs.levels", "obs.command", "obs.ack", "obs.sources",
+                  "obs.refresh", "obs.health", "obs.purpose", "fixture-health.command"):
         (control / stale).unlink(missing_ok=True)
 
 

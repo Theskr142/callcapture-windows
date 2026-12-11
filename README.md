@@ -1,39 +1,42 @@
 # CallCapture for Windows
 
-Record a call with permission, watch your microphone and Firefox levels, and save a timestamped English transcript on your PC. A Windows tray icon and a small recording panel show when capture is active.
+Choose a microphone and a running call app, record both sides on separate tracks, and save a timestamped English transcript on your PC. A ten-second sound check lets you hear your choices before recording. You can also capture computer playback or use the microphone alone.
 
 ## Install
 
 1. Use **Windows 11 x64** or **Windows 10 x64 22H2**, a Direct3D 11-capable graphics adapter, a working Windows audio input and at least 3 GB of free space for setup. Leave additional space for calls. Install **64-bit Python 3.12** with Tcl/Tk, pip and the Windows launcher. Keep that Python installation available. If setup reports a missing Visual C++ runtime, install the Microsoft x64 redistributable. [Python for Windows](https://www.python.org/downloads/windows/) · [Microsoft Visual C++ x64 runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe)
-2. Download the Windows x64 ZIP and its SHA-256 file. In PowerShell, run `Get-FileHash .\CallCapture-for-Windows-0.1.0-x64.zip` and compare its hash with the checksum file. Use **Extract All**. [Windows release](https://github.com/Theskr142/callcapture-windows/releases/latest)
+2. Use the Windows x64 ZIP and its matching SHA-256 file. In PowerShell, run `Get-FileHash .\CallCapture-for-Windows-0.2.0-rc.1-x64.zip` for this candidate and compare its hash with the checksum file. Use **Extract All**. To build this candidate from its source checkout, run `py -3.12 build.py` and use the ZIP in `dist`. Published versions are available on the [releases page](https://github.com/Theskr142/callcapture-windows/releases).
 3. Open the extracted folder and double-click **Setup.cmd**. Choose whether you want a Start menu shortcut, then select **Download and install**. Setup fetches a dedicated portable OBS Studio, hash-checked Python packages and an English speech model. The per-user install goes in `%LOCALAPPDATA%\CallCapture for Windows`. The release is unsigned.
-4. Select **Open CallCapture**. For later sessions use the Start menu shortcut or **Start CallCapture.cmd** in the installed folder. The first launch opens the status panel. Wait for **Ready**.
+4. Select **Open CallCapture**. For later sessions use the Start menu shortcut or **Start CallCapture.cmd** in the installed folder. The first launch opens the recording panel.
 
 If Windows shuts down during setup and the next attempt reports an existing destination, inspect the installation folder, move the incomplete folder aside and run setup again. Setup always uses a new destination.
 
 ## Record a call
 
-Get permission to record from everyone on the call before you start. Select the input you want under **Windows Settings → System → Sound → Input**, check the Windows microphone meter, and allow microphone access for desktop apps. The recorder uses the Windows default input.
+Get permission from everyone before recording a call or sound check. Allow microphone access for desktop apps in Windows. In the panel, pick your headset, USB mic or built-in microphone, or leave **Windows default microphone** selected. The recorder uses the selected input throughout that recording.
+
+| Recording mode | What goes on the call-audio track |
+| --- | --- |
+| **Microphone + one app** | Open the calling app, choose **Refresh sources**, then select it from the list. Other audible tabs in the same browser may be included. Windows matches the executable name. Two apps using the same executable name share a choice and either may be captured. Check the app meter and play a sound check. |
+| **Microphone + computer audio** | The panel shows the Windows default playback device. Make sure the call plays on that device. The recorder keeps that output for the call, including notifications and other apps playing through it. |
+| **Microphone only** | Records speech reaching the selected microphone. For a speakerphone or an in-person conversation, position the microphone so it can hear everyone. The call-audio track stays silent. |
+
+Use **Sound check (10 s)** to record a short sample with the same routing as your call. Speak and play audio in the selected app or on the selected output. Watch each meter and its last-heard time. Select **Finish check** to stop early, then **Play check** to hear the mix. Use headphones to reduce echo. The sample is temporary, stays separate from saved calls and never enters the transcription queue. Starting another check replaces it. Changing sources requires a fresh check for playback.
 
 | Control | What it does |
 | --- | --- |
-| Start / Save or **F5** | Start microphone preflight. Wait for **Recording**, then speak. Press again to save. |
+| Start / Save or **F5** | Check source availability and microphone data, then start. Wait for **Recording** and press again to save. |
 | Discard or **F4** | Cancel preflight or discard the active recording. The discarded call is excluded from transcription. |
 | Global shortcuts checkbox | Opt in to F5 and F4 across apps while CallCapture is running. Turn shortcuts off to return the keys to other apps. If Windows reports a conflict, the panel buttons still work. |
 | Tray icon | Reopen the panel, find recordings and transcripts, retry failed transcription or quit. |
 
-Choose the audio mode **before starting each call**.
-
-- **Microphone + Firefox** captures your default input and Firefox application audio. Open Firefox for the call and mute other tabs and windows. Any other audible Firefox tab can be included. Check the Firefox meter while the other person speaks. Use headphones to reduce audio picked up twice.
-- **Microphone only** is for a speakerphone or an in-person conversation. Position the microphone so it can hear everyone. Firefox is excluded.
-
-During a recording the panel shows elapsed time, separate levels and microphone warnings. A moving meter confirms signal reached the recorder. Listen to a short sample when setting up a new device.
+The panel distinguishes a quiet source from a microphone, playback device or selected app that disappears. If a source disconnects during a call, check its warning. The recording continues with the available audio. You can reconnect the source or save the partial call and choose a different one. Verify the meters when audio resumes. App capture availability depends on what Windows and OBS can capture. Check the actual app and audio route before an important call.
 
 ## Recordings and transcripts
 
 The default archive is the **CallCapture Recordings** folder in your Windows Documents folder. Use the tray commands to open the dated `Recordings\YYYY-MM-DD` and `Transcripts\YYYY-MM-DD` folders. If Documents is synchronized by another service, its sync settings apply.
 
-Each MKV has a small black video placeholder and three audio tracks in order: the mix, your microphone, and Firefox. The Firefox track is silent in microphone-only mode. The local CPU worker uses Whisper small.en on the mix for a Firefox call or on the microphone track for a mic-only call. It writes a UTF-8 TXT with segment start and end times. Recording and transcription use local files. Setup downloads the dependencies and model once. OBS or its plug-ins may perform their own update checks.
+Each MKV has a small black video placeholder and three audio tracks in order: the mix, your microphone, and call audio. The local CPU worker uses Whisper small.en on the mix, or on the microphone track in mic-only mode. It writes a UTF-8 TXT with the audio mode, segment start and end times, and a warning if a selected track has little signal. Existing Firefox recording receipts can still be transcribed. Recording and transcription use local files. Setup downloads the dependencies and model once. OBS or its plug-ins may perform their own update checks.
 
 Whisper can miss speech or get names and numbers wrong. Check the recording before relying on a transcript. Saved calls wait for transcription in the background. After an interruption, reopen CallCapture to resume unfinished work. Use **Retry transcripts** after correcting an error. An MKV interrupted before OBS confirmed a save stays in the archive for manual review.
 

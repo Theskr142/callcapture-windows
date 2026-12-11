@@ -1,26 +1,38 @@
-# Release verification
+# Windows verification
 
-## Windows test procedure
+## Test the packaged recorder
 
-The release check builds the ZIP, verifies its checksum, extracts it into a new folder and runs its installer. The app starts on a separate Windows desktop with its own portable OBS instance and synthetic microphone and Firefox inputs. The test never switches the user's input desktop. Run this from a Windows PowerShell session with a 64-bit Python 3.12 executable:
+Run the following in Windows PowerShell with 64-bit Python 3.12 installed. The script builds the ZIP, checks its checksum, extracts it, installs into a new temporary folder and prints the location of the test artifacts.
 
 ```powershell
 .\tests\windows-release.ps1 -Python (py -3.12 -c "import sys; print(sys.executable)")
 ```
 
-The test downloads the dependencies and model and requires at least 3 GB free. On a disposable Windows account, add `-TestStartMenu` to exercise shortcut creation and removal. The test prints the scratch folder and release digest. Synthetic recordings and transcripts are kept there for inspection.
+Allow at least 3 GB for the private runtime, model and recordings. To reuse the official, pinned OBS archive, pass its path with `-ObsArchive`. On a disposable account, add `-TestStartMenu` to exercise shortcut creation and removal. The recording tests use an invisible Windows desktop with its own OBS installation, settings, generated voices and archive. They leave the user's input desktop available.
 
-## Checks exercised on Windows 11 x64
+## Recording coverage
 
-| Check | Evidence |
+| Check | What is verified |
 | --- | --- |
-| Capture and routing | Actual OBS saved a mix, microphone and call track. The recording contained the two generated phrases about a blue bicycle and an orange rocket. Each phrase matched its original waveform on the assigned track. |
-| Microphone only | The microphone phrase was present in audio and text. The Firefox track contained silence and the Firefox words were absent from the transcript. |
-| Transcript timing | The audio verifier matches each known waveform, then checks the corresponding recognized words and their segment boundaries. In the two-mode packaged test, each boundary was within 0.36 seconds of the recorded cue. |
-| Controls and status | F5/F4 registered on the isolated desktop. The test delivered their Windows hotkey messages to that registration and checked start/save, discard, elapsed time, both level meters, hiding and reopening the panel, and quitting the private processes. |
-| Discard | A third MKV appeared during recording and was removed after F4. Hashes for both earlier recordings and transcripts stayed the same. |
-| Interrupted transcription | The test stopped the isolated application's process tree while a real worker held the output lock. The next launch completed one transcript from the saved MKV. A duplicate worker request preserved the completed file. |
-| Mic preflight | A missing synthetic microphone source caused preflight to reject the start. Cancelling during preflight produced no MKV. |
-| UI and installation guards | The panel passed 88 checks across two audio modes, 11 recording states and four display scales. Additional tests cover shortcut conflicts, per-install process ownership, removal during active use, existing files, and reinstallation. |
+| Windows source discovery | A new GUI application appears in the real OBS source picker. Its executable can be selected and disappears when the application closes. No microphone is opened during discovery. |
+| App and computer-audio modes | Generated speech on each input goes through OBS, recording and local transcription. The verifier compares the known waveforms against the mix, correct track and opposite track. It checks the MKV labels, selected mode or executable, recognized words and their timestamps. |
+| Microphone only | The microphone phrase appears on its own track and in the transcript. The call track is silent, and the other phrase is absent from the mix and transcript. |
+| Sound check | A ten-second sample stops automatically. The decoded playback WAV contains both generated phrases. The test intercepts the final Windows speaker call. The call archive and transcription queue stay empty. |
+| Source loss | The test removes the selected app from the synthetic source catalog during recording, checks the warning, and saves the call. Controller tests distinguish a quiet source from a missing app, microphone or playback device. |
+| Controls and layout | The panel exercises all three modes at four display scales, unavailable sources, duplicate microphone names, replay and saving after source loss. On the invisible desktop, F5/F4 register, and Windows hotkey messages to that registration drive start/save and discard. Hiding and reopening from the tray also run in the installed copy. |
+| Recovery and removal | The test interrupts a worker while it holds the transcript lock, restarts the recorder and verifies the finished text and timing. Discard removes only the new recording. Uninstall removes the test installation and preserves the saved calls. Existing Firefox completion receipts remain readable. |
 
-The speech inputs are generated WAVs routed through OBS media sources. These tests exercise encoding, track assignment, monitoring, queue recovery and local inference. They do not measure a physical microphone, a Bluetooth disconnect or a live Firefox call. The isolated-desktop hotkey test does not synthesize keystrokes on a person's active desktop.
+The browser picker was also exercised with **Chrome for Testing 159.0.8154.59**, **Microsoft Edge 158.0.4370.61** and **Firefox 162.0**. Each appeared in the real OBS picker when opened and disappeared when closed. Each used a fresh temporary profile on the invisible desktop and a silent blank page. To repeat this check, run `tests/browser_picker.py` with `--obs-archive` and one `--browser` executable path for each browser.
+
+The separate `tests/windows_app_hook.py --obs-archive <official-OBS-ZIP>` test verifies the Windows audio capture connection itself. Two silent programs have the same window title and class, but different executable names. The real WASAPI capture plugin reports which process it connected to. The test closes the selected program, checks for a source-loss warning and saves the recording while the other program remains open. A generated microphone signal provides the only sound in this test.
+
+## Live-call checks
+
+App discovery, attachment to a process and recording generated inputs cover different parts of the audio path. Before claiming support for a particular call client, run a consented call in it and record the app version, Windows version and devices used.
+
+1. Select the headset and the call app. Run a sound check, take turns speaking, watch both meters, then play it back.
+2. Save a call. Listen to the microphone and call tracks individually. Confirm that playback from a separate application stays off the call track in app mode. For a browser, check the effect of a second audible tab in that same browser.
+3. Repeat using computer audio and the playback device shown in the panel. Confirm that both the call and other applications playing on that output are included. Repeat in mic-only mode with headphones and confirm the remote track is silent.
+4. Disconnect the headset or close the calling app mid-call. Check the warning, save the partial call and verify the speech recorded before the interruption. Reconnect, run a fresh sound check and record again.
+
+Live calls in Chrome, Edge, Firefox, Teams and Zoom, physical Bluetooth disconnection, acoustic playback and physical global keypresses on the user's active desktop require hands-on verification. macOS and Linux capture have not been implemented.

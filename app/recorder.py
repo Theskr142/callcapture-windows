@@ -11,6 +11,12 @@ from runtime import atomic_text, read_json, write_json
 log = logging.getLogger("callcapture")
 LIVE = {"starting", "recording", "stopping", "discarding", "save delayed", "discard delayed",
         "stop unconfirmed", "connection lost"}
+SOURCE_WARNINGS = {
+    "app-missing": "The selected app closed. Your recording continues. Reopen the app or save this call.",
+    "app-unconnected": "Windows lost the selected app's audio connection. Your recording continues. Check the app or save this call.",
+    "mic-missing": "The selected microphone disconnected. Your recording continues. Reconnect it or save this call.",
+    "output-missing": "The playback device disconnected. Your recording continues. Reconnect it or save this call.",
+}
 
 
 class Recorder:
@@ -32,6 +38,10 @@ class Recorder:
         self.quitting = False
         self.levels = (None, None)
         self.meter_mode = None
+        self.microphone_id = "default"
+        self.app_id = ""
+        self.checking = False
+        self.heard_at = [None, None]
         self.warning = ""
         self.last_good_mic = self.last_sample = time.monotonic()
         self.last_read = time.monotonic()
@@ -63,10 +73,12 @@ class Recorder:
 
     def message(self, command, mode):
         token = str(time.time_ns())
-        wire_mode = "mic-only" if mode == "mic" else "browser"
-        # OBS resolves its default Windows input when creating this call's source.
+        wire_mode = "mic-only" if mode == "mic" else mode
+        fields = (command, str(int(time.time())), self.microphone_id, wire_mode, token, self.app_id)
+        if any(not isinstance(value, str) or any(c in value for c in "\r\n\0") for value in fields):
+            raise ValueError("Invalid audio source identifier. Refresh the source list.")
         atomic_text(self.control / "obs.command",
-                    f"{command}\n{int(time.time())}\ndefault\n{wire_mode}\n{token}\n")
+                    "\n".join(fields) + "\n")
         self.pending = command, token, time.monotonic() + 7
 
     def dispatch(self, action, mode):
@@ -77,17 +89,26 @@ class Recorder:
             raise ValueError("Connect to the dedicated OBS recorder first.")
         if action == "toggle":
             action = "save" if phase in ("recording", "save delayed") else "start"
+        if action == "discard" and self.checking:
+            action = "discard-check"
         if self.pending:
-            if action == "discard" and self.pending[0] == "start":
+            if action in ("discard", "discard-check") and self.pending[0] in ("start", "check"):
                 self.wait_discard = True
                 return
             raise ValueError("Wait for OBS to confirm the current action.")
-        if action == "start" and (phase == "idle" or phase.startswith("error:")):
-            self.message("start", mode)
+        if action in ("start", "sound-check") and (phase == "idle" or phase.startswith("error:")):
+            check = action == "sound-check"
+            self.message("check" if check else "start", mode)
+            self.checking = check
+            self.heard_at = [None, None]
             self.phase = "starting"
         elif action == "save" and phase in ("recording", "save delayed"):
             self.message("stop", mode)
             self.phase = "stopping"
+        elif action == "discard-check" and self.checking and phase in (
+                "starting", "recording", "stopping", "discard delayed", "save delayed"):
+            self.message("discard-check", mode)
+            self.phase = "discarding"
         elif action == "discard" and phase in ("starting", "recording", "discard delayed", "save delayed"):
             self.message("discard", mode)
             self.phase = "discarding"
@@ -101,7 +122,7 @@ class Recorder:
             return True
         if not self.fresh("obs.status"):
             raise ValueError("The dedicated OBS is unresponsive. Check its tray icon before quitting.")
-        self.message("quit", "browser")
+        self.message("quit", "mic")
         self.quitting = True
         self.phase = "closing"
         return False
@@ -121,10 +142,17 @@ class Recorder:
         try:
             first, second, source_mode = text.split() if text else ()
             self.levels = tuple(None if int(db) <= -99900 else int(db) / 100 for db in (first, second))
-            self.meter_mode = "mic" if source_mode == "mic-only" else "browser"
-        except ValueError:
+            self.meter_mode = {"mic-only": "mic", "browser": "app", "app": "app", "system": "system"}[source_mode]
+        except (ValueError, KeyError):
             self.levels = (None, None)
         mic, call = self.levels
+        for index, level in enumerate(self.levels):
+            if level is not None and level >= -48:
+                self.heard_at[index] = now
+        health = self.fresh("obs.health")
+        if health in SOURCE_WARNINGS:
+            self.warning = SOURCE_WARNINGS[health]
+            return
         dt = max(0, min(now - self.last_read, 0.6))
         self.last_read = now
         if mic is not None:
@@ -173,8 +201,10 @@ class Recorder:
         self.reported = reported
         if self.pending:
             command, token, deadline = self.pending
-            expected = {"start": {"starting", "recording"}, "stop": {"stopping", "save delayed", "idle"},
-                        "discard": {"discarding", "discard delayed", "idle"}}[command]
+            expected = {"start": {"starting", "recording"}, "check": {"starting", "recording"},
+                        "stop": {"stopping", "save delayed", "idle"},
+                        "discard": {"discarding", "discard delayed", "idle"},
+                        "discard-check": {"discarding", "discard delayed", "idle"}}[command]
             acknowledged = self.fresh("obs.ack") == token
             if (reported in expected and (reported != "idle" or acknowledged)) or (
                     reported.startswith("error:") and acknowledged):
@@ -187,6 +217,10 @@ class Recorder:
         if reported != self.phase and reported.startswith("error:"):
             self.notice(reported.removeprefix("error:").strip())
         self.phase = reported
+        if reported in ("starting", "recording", "stopping", "discarding"):
+            purpose = self.fresh("obs.purpose")
+            if purpose in ("check", "recording"):
+                self.checking = purpose == "check"
         if self.wait_discard and not self.pending:
             self.wait_discard = False
             if reported in ("starting", "recording"):
@@ -203,6 +237,7 @@ class Recorder:
                 self.latest_call = None
             self.meter(now, mode)
         elif reported == "idle" or reported.startswith("error:"):
+            self.checking = False
             self.started = self.meter_mode = None
             self.levels = (None, None)
             self.warning = ""

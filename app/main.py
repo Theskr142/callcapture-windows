@@ -12,13 +12,22 @@ import time
 import uuid
 
 from runtime import Archive, read_json, send_action, write_json
+from soundcheck import SoundCheck
 from windows import documents, Hotkeys, Instance, parse_hotkeys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from capture import backend
 
 log = logging.getLogger("callcapture")
 ACTIONS = ("status", "show", "start", "save", "discard", "retry", "quit", "mode-mic",
-           "mode-browser", "reconnect")
+           "mode-browser", "mode-app", "mode-system", "reconnect", "refresh-sources",
+           "sound-check", "play-check", "discard-check")
+
+
+def valid_action(action):
+    if isinstance(action, str) and (action in ACTIONS or action.startswith(("select-app:", "select-mic:"))):
+        return action
+    raise ValueError("Unknown CallCapture action.")
 
 
 class Controller:
@@ -38,13 +47,22 @@ class Controller:
                 raise ValueError("Invalid preferences")
         except (OSError, ValueError):
             self.settings = {}
-        self.mode = self.settings.get("mode", "browser")
-        if self.mode not in ("browser", "mic"):
-            self.mode = "browser"
+        saved_mode = self.settings.get("mode")
+        self.mode = saved_mode if saved_mode in ("app", "system", "mic") else "app"
         self.last_notice = ""
         self.archive = Archive(home, data, self.notice)
         fixtures = (options.fixture_mic, options.fixture_call) if options.fixture_mic else None
         self.recorder = Recorder(home, self.archive.recordings, fixtures, self.notice)
+        legacy_app = "firefox.exe" if saved_mode == "browser" else ""
+        for field, fallback in (("app_id", legacy_app), ("microphone_id", "default")):
+            saved = self.settings.get(field)
+            setattr(self.recorder, field, saved if isinstance(saved, str) and saved.isprintable() else fallback)
+        self.catalog = {"apps": [], "microphones": [], "modes": []}
+        self.next_sources = 0
+        self.check = SoundCheck(home)
+        self.saw_check = False
+        self.discarding_check = False
+        self.reported_warning = ""
         self.keys = options.hotkeys or ("F5", "F4")
         self.hotkeys = None
         self.no_hotkeys = options.no_hotkeys
@@ -108,19 +126,94 @@ class Controller:
         except (OSError, RuntimeError, ValueError) as error:
             self.notice(str(error))
 
+    def require_idle(self):
+        rec = self.recorder
+        if rec.pending or rec.quitting or (rec.phase != "idle" and not rec.phase.startswith("error:")):
+            raise ValueError("Change sources or play a sound check when the recorder is ready.")
+
+    def source_problem(self):
+        if self.mode not in self.catalog["modes"]:
+            return "Waiting for an available capture mode. Refresh the sources."
+        if not any(item["id"] == self.recorder.microphone_id for item in self.catalog["microphones"]):
+            return "Select an available microphone."
+        if self.mode == "system" and not self.catalog.get("output_label"):
+            return "Connect a playback device or choose another recording mode."
+        if self.mode == "app" and not any(item["id"] == self.recorder.app_id for item in self.catalog["apps"]):
+            return "Open your calling app, refresh the sources, and select the app."
+        return ""
+
+    def change_source(self, action):
+        self.require_idle()
+        if action.startswith("mode-"):
+            mode = action.removeprefix("mode-")
+            if mode == "browser":
+                self.recorder.app_id = "firefox.exe"
+                mode = "app"
+            if mode not in ("app", "mic", "system"):
+                raise ValueError("Unknown capture mode.")
+            self.mode = mode
+        else:
+            kind, _, identifier = action.partition(":")
+            apps = kind == "select-app"
+            choices = self.catalog["apps" if apps else "microphones"]
+            if not any(item["id"] == identifier for item in choices):
+                raise ValueError("That source is unavailable. Refresh the list and choose again.")
+            if apps:
+                self.recorder.app_id = identifier
+            else:
+                self.recorder.microphone_id = identifier
+        self.check.stop_playback()
+        self.check.sample = None
+        self.last_notice = ""
+        self.settings.update(mode=self.mode, app_id=self.recorder.app_id,
+                             microphone_id=self.recorder.microphone_id)
+        write_json(self.settings_path, self.settings)
+
     def dispatch(self, action):
-        if action in ("toggle", "start", "save", "discard"):
+        if action in ("toggle", "start", "save", "discard", "discard-check", "sound-check"):
+            if action == "discard" and (self.recorder.checking or self.saw_check):
+                action = "discard-check"
             self.recorder.tick(self.mode)
+            if action == "discard-check":
+                rec = self.recorder
+                if ((rec.phase == "idle" or rec.phase.startswith("error:")) and not rec.pending
+                        and (self.check.sample or self.saw_check)):
+                    self.check.clear()
+                    self.saw_check = self.discarding_check = False
+                    self.notice("Sound check discarded.")
+                    return
+                if rec.checking and rec.pending and rec.pending[0] == "stop":
+                    # Finish closing the MKV before erasing it. Never overwrite the pending Save.
+                    self.discarding_check = True
+                    return
+            if action in ("toggle", "start", "sound-check") and (
+                    self.recorder.phase == "idle" or self.recorder.phase.startswith("error:")):
+                problem = self.source_problem()
+                if problem:
+                    raise ValueError(problem)
+                self.check.stop_playback()
+            if action == "sound-check":
+                self.require_idle()
+                self.check.clear()
             self.recorder.dispatch(action, self.mode)
+            if action == "sound-check":
+                self.saw_check = True
+                self.discarding_check = False
+            elif action == "discard-check":
+                self.discarding_check = True
             self.last_notice = ""
         elif action == "show":
             self.panel.show()
-        elif action in ("mode-mic", "mode-browser"):
-            if self.recorder.pending or self.recorder.phase != "idle" and not self.recorder.phase.startswith("error:"):
-                raise ValueError("Change the audio source when the recorder is ready.")
-            self.mode = action.removeprefix("mode-")
-            self.settings["mode"] = self.mode
-            write_json(self.settings_path, self.settings)
+        elif action.startswith(("mode-", "select-app:", "select-mic:")):
+            self.change_source(action)
+        elif action == "refresh-sources":
+            self.require_idle()
+            backend.refresh_sources(self.recorder.control)
+            self.next_sources = 0
+        elif action == "play-check":
+            self.require_idle()
+            self.check.play()
+            self.notice("Playing the sound check.")
         elif action == "shortcuts":
             self.set_hotkeys(not bool(self.hotkeys))
             if not self.explicit_keys:
@@ -134,7 +227,6 @@ class Controller:
             if self.recorder.phase not in ("offline", "connection lost", "stop unconfirmed"):
                 raise ValueError("Reconnect is available when the dedicated recorder is offline.")
             if self.recorder.phase != "offline":
-                from capture import backend
                 if backend.running(self.recorder.obs_root):
                     raise ValueError("The dedicated OBS is still running. Check its tray icon first.")
             self.recorder.attach()
@@ -159,7 +251,7 @@ class Controller:
                 if time.time() > data["expires"]:
                     raise ValueError("The command expired.")
                 action = data["action"]
-                if action not in ACTIONS or action == "status":
+                if valid_action(action) == "status":
                     raise ValueError("Invalid request.")
                 self.dispatch(action)
                 result = {"ok": True, "action": action}
@@ -170,7 +262,13 @@ class Controller:
 
     def state(self):
         rec = self.recorder
-        return {"phase": rec.phase, "mode": rec.meter_mode or self.mode,
+        now = time.monotonic()
+        return {**self.catalog, "phase": rec.phase, "mode": rec.meter_mode or self.mode,
+                "app_id": rec.app_id, "microphone_id": rec.microphone_id,
+                "can_start": not self.source_problem(), "sound_check": rec.checking,
+                "can_replay_check": self.check.sample is not None,
+                "last_heard": [None if t is None or rec.phase != "recording" else int(now - t)
+                               for t in rec.heard_at],
                 "levels": rec.levels, "warning": rec.warning,
                 "elapsed": max(0, int(time.time() - rec.started)) if rec.started else 0,
                 "hotkeys": list(self.keys) if self.hotkeys else [],
@@ -184,13 +282,35 @@ class Controller:
     def poll(self):
         try:
             self.recorder.tick(self.mode)
-            self.receive()
             now = time.monotonic()
+            rec = self.recorder
+            if now >= self.next_sources and rec.bound:
+                self.catalog = backend.read_sources(rec.control)
+                self.next_sources = now + 0.8
+            if rec.checking:
+                self.saw_check = True
+            elif self.saw_check and rec.phase == "idle":
+                self.saw_check = False
+                if not self.discarding_check and self.check.finish():
+                    self.notice(self.check.result(self.mode))
+                else:
+                    self.check.clear()
+                    self.notice("Sound check discarded.")
+                self.discarding_check = False
+            elif rec.phase.startswith("error:"):
+                self.saw_check = False
+            if rec.warning != self.reported_warning:
+                self.reported_warning = rec.warning
+                if rec.warning and self.tray and self.tray.icon.visible:
+                    try:
+                        self.tray.icon.notify(rec.warning, "CallCapture")
+                    except OSError:
+                        log.warning("Windows could not show the audio warning")
+            self.receive()
             if self.recorder.quitting and now >= self.quit_check:
                 if self.recorder.process is not None:
                     closed = self.recorder.process.poll() is not None
                 else:
-                    from capture import backend
                     closed = not backend.running(self.recorder.obs_root)
                 if closed:
                     self.done = True
@@ -220,6 +340,9 @@ class Controller:
     def close(self):
         try:
             self.archive.pause()
+            self.check.stop_playback()
+            if self.done:
+                self.check.clear()
             if self.hotkeys:
                 self.hotkeys.close()
             if self.tray:
@@ -237,7 +360,7 @@ def main():
     parser = argparse.ArgumentParser(description="CallCapture for Windows")
     parser.add_argument("--home", type=Path, default=Path(os.environ["LOCALAPPDATA"]) / "CallCapture for Windows")
     parser.add_argument("--data", type=Path, help="Archive directory, outside the application home")
-    parser.add_argument("--action", choices=ACTIONS, help="Send a command to a running panel")
+    parser.add_argument("--action", type=valid_action, help="Panel command, select-app:ID or select-mic:ID")
     shortcuts = parser.add_mutually_exclusive_group()
     shortcuts.add_argument("--no-hotkeys", action="store_true")
     shortcuts.add_argument("--hotkeys", type=parse_hotkeys, metavar="START,DISCARD",

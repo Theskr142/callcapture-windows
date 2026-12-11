@@ -19,7 +19,7 @@ def main():
     if not desktop or not user.SetThreadDesktop(desktop):
         raise ctypes.WinError(ctypes.get_last_error())
     import tkinter as tk
-    from panel import Panel
+    from panel import MODES, Panel
 
     phases = ("idle", "starting", "recording", "stopping", "discarding", "offline", "connection lost",
               "save delayed", "discard delayed", "stop unconfirmed", "error: No microphone samples")
@@ -28,24 +28,43 @@ def main():
         window = tk.Tk()
         try:
             window.tk.call("tk", "scaling", (96 / 72) * scale)
-            panel = Panel(window, lambda action: None, "browser", ("F5", "F4"))
+            events = []
+            panel = Panel(window, events.append, "app", ("F5", "F4"))
+            state = dict(levels=(-12.0, -20.0), warning="", hotkeys=[], worker_pid=None,
+                         elapsed=76, last_notice="", failed_count=0, modes=list(MODES),
+                         apps=[{"id": "example.exe", "label": "Example Browser"}], app_id="example.exe",
+                         microphones=[{"id": "default", "label": "Windows default microphone"},
+                                      {"id": "usb-mic", "label": "USB microphone"},
+                                      {"id": "usb-mic-2", "label": "USB microphone"}],
+                         microphone_id="usb-mic", sound_check=False, can_replay_check=True,
+                         can_start=True, last_heard=(0, 6))
             for phase in phases:
-                for mode in ("browser", "mic"):
-                    state = dict(phase=phase, mode=mode, levels=(-12.0, -20.0 if mode == "browser" else None),
-                                 warning="", hotkeys=[], worker_pid=None, elapsed=76, last_notice="", failed_count=0)
+                for mode in MODES:
+                    state.update(phase=phase, mode=mode)
                     panel.update(state)
                     window.update()
-                    assert str(panel.primary["state"]) == ("normal" if phase in ("idle", "recording", "save delayed")
-                                                           or phase.startswith("error:") else "disabled")
-                    assert str(panel.mode["state"]) == ("readonly" if phase == "idle" or phase.startswith("error:")
-                                                        else "disabled")
+                    ready = phase == "idle" or phase.startswith("error:")
+                    assert str(panel.primary["state"]) == ("normal" if ready or phase in ("recording", "save delayed")
+                                                           else "disabled")
+                    assert str(panel.mode["state"]) == ("readonly" if ready else "disabled")
+                    assert str(panel.check["state"]) == ("normal" if ready else "disabled")
+                    assert str(panel.play["state"]) == ("normal" if ready else "disabled")
+                    assert str(panel.refresh["state"]) == ("normal" if ready else "disabled")
+                    assert panel.mode.get() == MODES[mode]
+                    assert panel.app.box.winfo_ismapped() == (mode == "app")
+                    assert panel.microphone.box.get() == "USB microphone"
                     assert panel.clock["text"] == "01:16"
-                    assert panel.meters[1][0]["text"] == ("Firefox" if mode == "browser" else "Firefox off")
+                    assert panel.meters[1][0]["text"] == {"app": "App audio", "system": "Computer audio",
+                                                          "mic": "Call audio"}[mode]
+                    if mode == "mic":
+                        assert panel.activity[1]["text"] == "Off"
+                    elif phase == "recording":
+                        assert panel.activity[1]["text"] == "Heard 6s ago"
                     parents = [window]
                     while parents:
                         parent = parents.pop()
                         for widget in parent.winfo_children():
-                            if isinstance(widget, tk.Menu):
+                            if isinstance(widget, tk.Menu) or not widget.winfo_ismapped():
                                 continue
                             x, y = widget.winfo_x(), widget.winfo_y()
                             assert x >= 0 and y >= 0, (scale, phase, widget)
@@ -53,6 +72,42 @@ def main():
                             assert y + widget.winfo_height() <= parent.winfo_height() + 1, (scale, phase, widget)
                             parents.append(widget)
                     checks += 1
+            state.update(phase="idle", mode="app")
+            panel.update(state)
+            panel.app.box.event_generate("<<ComboboxSelected>>")
+            panel.microphone.box.current(2)
+            panel.microphone.box.event_generate("<<ComboboxSelected>>")
+            panel.mode.current(1)
+            panel.mode.event_generate("<<ComboboxSelected>>")
+            panel.refresh.invoke()
+            panel.check.invoke()
+            panel.play.invoke()
+            assert events == ["select-app:example.exe", "select-mic:usb-mic-2", "mode-system",
+                              "refresh-sources", "sound-check", "play-check"], events
+
+            state.update(phase="recording", sound_check=True, last_heard=(0, None))
+            title, _ = panel.update(state)
+            assert "Recording sound check" in title
+            assert panel.check["text"] == "Finish check"
+            assert panel.activity[1]["text"] == "Not heard yet"
+            assert str(panel.primary["state"]) == str(panel.play["state"]) == "disabled"
+            panel.check.invoke()
+            assert events[-1] == "save"
+
+            state.update(sound_check=False, warning="The selected app closed. Save the recording.")
+            title, _ = panel.update(state)
+            assert "Check sources" in title and panel.detail["text"] == state["warning"]
+            assert str(panel.primary["state"]) == "normal"
+            state.update(phase="idle", warning="", apps=[], can_start=False, can_replay_check=False)
+            panel.update(state)
+            assert panel.app.box.get() == "Call app unavailable"
+            assert str(panel.app.box["state"]) == str(panel.primary["state"]) == "disabled"
+            assert str(panel.check["state"]) == str(panel.play["state"]) == "disabled"
+            assert str(panel.refresh["state"]) == "normal"
+
+            state.update(mode="mic", modes=["mic"], can_start=True)
+            panel.update(state)
+            assert tuple(panel.mode["values"]) == ("Microphone only",)
             print(f"{scale:.0%}: panel size {window.winfo_width()} x {window.winfo_height()}")
         finally:
             window.destroy()

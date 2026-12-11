@@ -16,10 +16,19 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "app")]
 from recorder import Recorder
 from runtime import Archive, current_status, write_json
+from soundcheck import check_result
 from windows import Hotkeys, Instance, kernel, user32
 
 
 class ControllerTests(unittest.TestCase):
+    def test_sound_check_names_each_missing_input_and_excludes_disabled_track(self):
+        self.assertIn("Both sources heard", check_result("app", True, True))
+        self.assertIn("no audible signal from microphone.", check_result("app", False, True))
+        self.assertIn("no audible signal from computer audio.", check_result("system", True, False))
+        self.assertIn("microphone or call audio", check_result("app", False, False))
+        self.assertIn("Microphone heard", check_result("mic", True, False))
+        self.assertNotIn("call audio", check_result("mic", False, False))
+
     def setUp(self):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
@@ -41,6 +50,29 @@ class ControllerTests(unittest.TestCase):
             self.archive.next_scan = 0
             self.archive.tick(True)
             start.assert_called_once_with(self.file, self.archive.transcripts / self.day.name / "Example.txt", "mic")
+
+    def test_legacy_and_new_recording_receipts_route_to_worker(self):
+        target = self.archive.transcripts / self.day.name / "Example.txt"
+        for fields in (["browser"], ["system"], ["app", "calls.exe"]):
+            with self.subTest(fields=fields), patch.object(self.archive, "start_worker") as start:
+                self.ready.write_text("\n".join(["OBS stopped", *fields]) + "\n", encoding="utf-8")
+                self.archive.next_scan = 0
+                self.archive.tick(True)
+                start.assert_called_once_with(self.file, target, *fields)
+
+    def test_health_reports_disconnects_separately_from_silence(self):
+        recorder = Recorder(self.archive.home, self.archive.recordings, None, self.messages.append)
+        recorder.control.mkdir()
+        (recorder.control / "obs.levels").write_text("-9000 -9000 app\n")
+        for health, expected in (("ok", ""), ("mic-missing", "microphone disconnected"),
+                                 ("app-missing", "app closed"), ("output-missing", "playback device disconnected")):
+            with self.subTest(health=health):
+                (recorder.control / "obs.health").write_text(health + "\n")
+                recorder.meter(time.monotonic(), "app")
+                self.assertIn(expected, recorder.warning)
+                if health == "ok":
+                    self.assertFalse(recorder.warning)
+                self.assertEqual(recorder.heard_at, [None, None])
 
     def test_recover_discard_and_exclude_conflicting_receipts(self):
         self.ready.write_text("OBS stopped\nbrowser\n", encoding="utf-8")

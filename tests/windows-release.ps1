@@ -1,4 +1,4 @@
-param([string]$Python = 'python', [switch]$TestStartMenu)
+param([string]$Python = 'python', [switch]$TestStartMenu, [string]$ObsArchive)
 $ErrorActionPreference = 'Stop'
 function Check-Native([string]$Operation) {
     if ($LASTEXITCODE -ne 0) { throw "$Operation failed ($LASTEXITCODE)" }
@@ -8,17 +8,20 @@ $scratch = Join-Path ([IO.Path]::GetTempPath()) ('callcapture-packaged-' + [guid
 $appHome = Join-Path $scratch 'installed app'
 $unpacked = Join-Path $scratch 'unpacked'
 $session = Join-Path $scratch 'session'
-$archive = Join-Path $repo 'dist\CallCapture-for-Windows-0.1.0-x64.zip'
 New-Item -ItemType Directory -Path $scratch | Out-Null
 Write-Host "Temporary test folder: $scratch"
-& $Python (Join-Path $repo 'build.py')
+$buildResult = & $Python (Join-Path $repo 'build.py')
 Check-Native 'Release build'
+if ($buildResult -notmatch '^[a-f0-9]{64}  (.+\.zip)$') { throw "Unexpected build result: $buildResult" }
+$archive = (Get-Item -LiteralPath $Matches[1]).FullName
+Write-Host $buildResult
 $expected = (Get-Content -LiteralPath "$archive.sha256" -Raw).Split(' ')[0]
 if ((Get-FileHash -LiteralPath $archive).Hash -ne $expected) { throw 'Archive digest mismatch' }
 Expand-Archive -LiteralPath $archive -DestinationPath $unpacked
-$bundle = Join-Path $unpacked 'CallCapture-for-Windows-0.1.0-x64'
+$bundle = Join-Path $unpacked ([IO.Path]::GetFileNameWithoutExtension($archive))
 $options = @()
 if ($TestStartMenu) { $options += '--shortcut' }
+if ($ObsArchive) { $options += @('--obs-archive', (Resolve-Path -LiteralPath $ObsArchive).Path) }
 & $Python -I (Join-Path $bundle 'setup_callcapture.py') install --yes --home $appHome @options
 Check-Native 'Fresh packaged installation'
 if ($TestStartMenu) {
@@ -31,15 +34,24 @@ if ($TestStartMenu) {
 $installedPython = Join-Path $appHome 'venv\Scripts\python.exe'
 & $installedPython -I -m pip check
 Check-Native 'Installed dependencies'
+& $installedPython (Join-Path $repo 'tests\ui_controller.py')
+Check-Native 'Controller, receipt and source health regressions'
+& $installedPython (Join-Path $repo 'tests\ui_layout.py')
+Check-Native 'Panel layout, selectors and sound check controls'
 & $installedPython (Join-Path $repo 'tests\package_e2e.py') --home $appHome --scratch $session
 Check-Native 'Packaged end-to-end synthetic calls'
-$before = @(Get-ChildItem -LiteralPath $session -Recurse -File -Filter '*.mkv' | Get-FileHash)
-if ($before.Count -lt 2) { throw 'Two recovered/saved audio outputs are required' }
+$archiveRoot = Join-Path $session 'archive'
+$savedCalls = @(Get-ChildItem -LiteralPath $archiveRoot -Recurse -File -Filter '*.mkv')
+$transcripts = @(Get-ChildItem -LiteralPath $archiveRoot -Recurse -File -Filter '*.txt')
+if ($savedCalls.Count -ne 3 -or $transcripts.Count -ne 3) {
+    throw 'Expected exactly three saved calls and transcripts after sound check and discard'
+}
+$before = @($savedCalls + $transcripts | Get-FileHash)
 & $Python -I (Join-Path $appHome 'setup_callcapture.py') remove --yes --home $appHome
 Check-Native 'Uninstall'
 if (Test-Path -LiteralPath $appHome) { throw 'Installation directory still present after removal' }
 if ($TestStartMenu -and (Test-Path -LiteralPath $shortcutPath)) { throw 'Owned Start menu shortcut survived removal' }
 foreach ($recording in $before) {
-    if ((Get-FileHash -LiteralPath $recording.Path).Hash -ne $recording.Hash) { throw 'Uninstall changed saved audio' }
+    if ((Get-FileHash -LiteralPath $recording.Path).Hash -ne $recording.Hash) { throw 'Uninstall changed a saved call or transcript' }
 }
 Write-Host "Passed the Windows package lifecycle. Tested archive SHA-256: $expected"

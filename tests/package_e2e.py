@@ -15,8 +15,9 @@ import subprocess
 import sys
 import time
 import uuid
+from unittest.mock import patch
 
-from audio_check import generate, verify
+from audio_check import CUES, generate, match, samples_from_wav, verify
 
 
 k = c.WinDLL("kernel32", use_last_error=True)
@@ -115,15 +116,17 @@ class InstalledPanel:
         self.instance = None
         self.hwnd = None
 
-    def start(self):
+    def start(self, *, fixtures=True):
         pythonw = self.home / "venv/Scripts/pythonw.exe"
         self.job = checked(create_job(None, None))
         limits = ExtendedLimit()
         limits.basic.flags = 0x2000  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
         checked(set_job(self.job, 9, c.byref(limits), c.sizeof(limits)))
         args = [str(pythonw), str(self.home / "app/main.py"), "--home", str(self.home),
-                "--data", str(self.scratch / "archive"), "--fixture-mic", str(self.scratch / "media/microphone.wav"),
-                "--fixture-call", str(self.scratch / "media/firefox.wav"), "--hotkeys", "F5,F4"]
+                "--data", str(self.scratch / "archive"), "--hotkeys", "F5,F4"]
+        if fixtures:
+            args += ["--fixture-mic", str(self.scratch / "media/microphone.wav"),
+                     "--fixture-call", str(self.scratch / "media/call.wav")]
         cmd = c.create_unicode_buffer(subprocess.list2cmdline(args))
         si = Startup(cb=c.sizeof(Startup), desktop=self.desktop_name)
         pi = ProcessInfo()
@@ -223,12 +226,25 @@ class InstalledPanel:
     def phase(self, value):
         return until(lambda: self.status().get("phase") == value, "recorder phase " + value)
 
+    def fixture_health(self, value):
+        path = self.home / "Control/fixture-health.command"
+        temp = path.with_suffix(".tmp")
+        temp.write_text(value + "\n", encoding="ascii")
+        temp.replace(path)
+
     def record(self, mode):
         self.action("mode-" + mode)
         self.press(1)
         self.phase("recording")
+        if mode == "app":
+            try:
+                self.action("mode-system")
+            except RuntimeError as error:
+                assert "when the recorder is ready" in str(error), str(error)
+            else:
+                raise AssertionError("The capture scope changed during a call.")
         active = [False, False]
-        end = time.monotonic() + 14
+        end = time.monotonic() + 12
         while time.monotonic() < end:
             state = self.status()
             if state:
@@ -236,10 +252,20 @@ class InstalledPanel:
                 for n, level in enumerate(state["levels"]):
                     active[n] |= level is not None and level > -50
             time.sleep(.09)
-        assert active == [True, mode == "browser"], active
-        assert self.status()["elapsed"] >= 12
+        assert active == [True, mode != "mic"], active
+        assert self.status()["elapsed"] >= 10
+        heard = self.status()["last_heard"]
+        assert (heard[0] is not None, heard[1] is not None) == (True, mode != "mic"), heard
+        if mode == "app":
+            # Remove only this synthetic source after both phrases have played.
+            self.fixture_health("app-missing")
+            until(lambda: "app closed" in self.status().get("warning", "").lower(),
+                  "source-loss warning while recording")
+            assert self.status()["phase"] == "recording"
         self.press(1)
         self.phase("idle")
+        if mode == "app":
+            self.fixture_health("ok")
         print("PASS F5 start/save; live meters and timer in", mode, flush=True)
 
     def stop(self, interrupt=False):
@@ -266,6 +292,87 @@ class InstalledPanel:
         self.job = self.proc = self.app_handle = None
 
 
+def exercise_live_picker(app):
+    """Enumerate a real GUI process on the private desktop without opening any audio input."""
+    program = app.scratch / "CallCaptureSourceProbe.exe"
+    source = """
+    using System.Windows.Forms;
+    public static class Probe {
+        [System.STAThread]
+        public static void Main() { Application.Run(new Form { Text = "Synthetic call window" }); }
+    }"""
+    env = dict(os.environ, CC_QA_SOURCE=source, CC_QA_PROGRAM=str(program))
+    subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+                    "$ErrorActionPreference='Stop'\n"
+                    "Add-Type -TypeDefinition $env:CC_QA_SOURCE -ReferencedAssemblies System.Windows.Forms "
+                    "-OutputAssembly $env:CC_QA_PROGRAM -OutputType WindowsApplication"],
+                   env=env, check=True, creationflags=subprocess.CREATE_NO_WINDOW)
+    app.start(fixtures=False)
+    si = Startup(cb=c.sizeof(Startup), desktop=app.desktop_name)
+    pi = ProcessInfo()
+    command = c.create_unicode_buffer(subprocess.list2cmdline([str(program)]))
+    checked(create_process(str(program), command, None, None, False, 0x4, None,
+                           str(app.scratch), c.byref(si), c.byref(pi)))
+    try:
+        checked(assign(app.job, pi.process))
+        if resume(pi.thread) == 0xffffffff:
+            raise c.WinError(c.get_last_error())
+        app.action("refresh-sources")
+        def present():
+            return any(entry["id"].casefold() == program.name.casefold() for entry in app.status().get("apps", []))
+        until(present, "OBS enumeration of the real synthetic call window", 30)
+        app.action("select-app:" + program.name.lower())
+        until(lambda: app.status().get("app_id", "").casefold() == program.name.casefold(), "selection of running app")
+        checked(terminate_process(pi.process, 0))
+        assert wait(pi.process, 3000) == 0
+        app.action("refresh-sources")
+        until(lambda: "apps" in app.status() and not present() and not app.status().get("can_start", True),
+              "closed app to become unavailable without switching capture sources", 30)
+        assert not any((app.scratch / "archive").rglob("*.mkv"))
+        app.stop()
+        print("PASS real OBS Windows source picker detected, selected and lost the private test window", flush=True)
+    finally:
+        if wait(pi.process, 0) != 0:
+            terminate_process(pi.process, 1)
+        close(pi.thread)
+        close(pi.process)
+
+
+def exercise_sound_check(app, media, data):
+    import winsound
+
+    app.action("sound-check")
+    until(lambda: app.status().get("sound_check") and app.status().get("phase") == "recording",
+          "temporary sound check recording")
+    until(lambda: app.status().get("can_replay_check") and not app.status().get("sound_check"),
+          "sound check to stop automatically and become playable", 30)
+    assert "Both sources heard." in app.status().get("last_notice", "")
+    assert not any(path.is_file() for path in data.rglob("*")), "Sound check modified the call archive."
+    checks = list((app.home / "SoundCheck").glob("Check-*.mkv"))
+    assert len(checks) == 1 and checks[0].with_suffix(".mkv.check").exists()
+    # Run the installed replay path. Intercept only the final Windows speaker call.
+    sys.path.insert(0, str(app.home / "app"))
+    from soundcheck import SoundCheck
+    check = SoundCheck(app.home)
+    assert check.finish()
+    sample = app.home / "SoundCheck/Playback.wav"
+    with patch.object(winsound, "PlaySound") as play:
+        check.play()
+        play.assert_called_once_with(str(sample), winsound.SND_FILENAME | winsound.SND_ASYNC | winsound.SND_NODEFAULT)
+        check.stop_playback()
+    playback = samples_from_wav(sample)
+    assert 8 < len(playback) / 16000 < 13, "Unexpected sound-check length"
+    for name in CUES:
+        score, start, _ = match(playback, samples_from_wav(media / (name + ".wav")))
+        assert score > 0.75 and abs(start - CUES[name][0]) < 1.75, (name, score, start)
+    app.action("discard-check")
+    until(lambda: not app.status().get("can_replay_check"), "completed check discarded")
+    assert not any((app.home / "SoundCheck").iterdir())
+    assert not any(path.is_file() for path in data.rglob("*"))
+    print("PASS sound check stopped automatically; replayed PCM contains both phrases; no archive or transcript",
+          flush=True)
+
+
 def exercise(home, scratch):
     home, scratch = home.resolve(), scratch.resolve()
     if not (home / ".callcapture-install.json").is_file() or home == (Path(os.environ["LOCALAPPDATA"]) / "CallCapture for Windows").resolve():
@@ -282,6 +389,7 @@ def exercise(home, scratch):
     desktop = checked(create_desktop(name, None, None, 0, 0x1FF, None))
     app = InstalledPanel(home, scratch, name, desktop)
     try:
+        exercise_live_picker(app)
         app.start()
         assert app.action("status")["instance"] == app.instance
         assert app.status()["tray_visible"]
@@ -290,8 +398,29 @@ def exercise(home, scratch):
         app.action("show")
         until(lambda: app.status().get("panel_visible"), "show from tray")
         print("PASS hide and reopen panel while tray remains active", flush=True)
+        app.action("refresh-sources")
+        until(lambda: any(item["id"] == "synthetic-call.exe" for item in app.status().get("apps", [])),
+              "synthetic calling app in picker")
+        app.action("mode-app")
+        app.action("select-app:synthetic-call.exe")
+        app.action("select-mic:fixture-mic")
+        until(lambda: app.status().get("app_id") == "synthetic-call.exe"
+              and app.status().get("microphone_id") == "fixture-mic", "selected synthetic sources")
+        app.fixture_health("mic-missing")
+        until(lambda: app.status().get("can_start") is False, "disconnected selected microphone")
+        try:
+            app.action("start")
+        except RuntimeError as error:
+            assert "available microphone" in str(error), str(error)
+        else:
+            raise AssertionError("Missing microphone silently fell back to another input.")
+        assert app.status()["microphone_id"] == "fixture-mic" and not any(data.rglob("*.mkv"))
+        app.fixture_health("ok")
+        until(lambda: app.status().get("can_start"), "restored synthetic microphone")
+        print("PASS unplugged selected microphone blocks start; reconnect restores selection", flush=True)
+        exercise_sound_check(app, media, data)
         sources = []
-        for mode in ("browser", "mic"):
+        for mode in ("app", "system", "mic"):
             app.record(mode)
             mkvs = set((data / "Recordings").glob("*/*.mkv")) - set(sources)
             assert len(mkvs) == 1, mkvs
@@ -312,13 +441,13 @@ def exercise(home, scratch):
         app.press(1)
         app.phase("recording")
         discarded = until(lambda: next((p for p in (data / "Recordings").glob("*/*.mkv") if p not in sources), None),
-                          "third recording before discard")
+                          "new recording before discard")
         app.press(2)
         app.phase("idle")
         until(lambda: not discarded.exists() and not discarded.with_suffix(".mkv.discard").exists(),
               "removal of discarded media")
         assert {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in data.rglob("*") if p.is_file()} == original
-        print("PASS F4 discard; both saved calls and transcripts still match their hashes", flush=True)
+        print("PASS F4 discard; all three saved calls and transcripts still match their hashes", flush=True)
         app.stop()
         print("PASS graceful quit; synthetic package end-to-end verified", flush=True)
     finally:

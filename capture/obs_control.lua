@@ -1,12 +1,15 @@
 local obs = obslua
-local control
+local control, recordings_directory, check_directory
 local phase = "booting"
 local live = false
 local stopping = false
 local discard = false
 local started_at = 0
 local fixture_mic, fixture_call
-local microphone_id
+local microphone_id, app_id, output_id
+local catalogue = {}
+local fixture_health = "ok"
+local check, check_started, check_finished = false, nil, nil
 local recording_mode = "browser"
 local ticks = 0
 local sources = {}
@@ -25,6 +28,109 @@ local waiting_for_live_audio = false
 
 local function write(path, text)
     return meters.cc_write(path, text, #text) ~= 0
+end
+
+-- Ask the active plugin for its choices without creating any audio source.
+local function choices(kind, field)
+    local properties = obs.obs_get_source_properties(kind)
+    if not properties then return nil end
+    local list = obs.obs_properties_get(properties, field)
+    local result = nil
+    if list then
+        result = {}
+        for i = 0, obs.obs_property_list_item_count(list) - 1 do
+            local id = obs.obs_property_list_item_string(list, i)
+            local label = obs.obs_property_list_item_name(list, i)
+            if id and id ~= "" and not id:find("%c") and label then
+                result[id] = label:gsub("%c", " ")
+            end
+        end
+    end
+    obs.obs_properties_destroy(properties)
+    return result
+end
+
+local function default_endpoint(resolve)
+    local identifier = ffi.new("char[2048]")
+    if resolve(identifier, 2048) > 0 then return ffi.string(identifier) end
+end
+
+local function refresh_catalogue()
+    local apps, microphones, outputs, default_mic, default_output
+    if fixture_mic then
+        microphones = {}
+        if fixture_health ~= "mic-missing" then
+            default_mic = "fixture-mic"
+            microphones[default_mic] = "Synthetic microphone"
+        end
+        apps = fixture_health == "app-missing" and {} or
+               {["synthetic-call.exe"]="synthetic-call.exe", ["firefox.exe"]="firefox.exe"}
+        outputs = {}
+        if fixture_health ~= "output-missing" then
+            default_output = "fixture-output"
+            outputs[default_output] = "Synthetic output"
+        end
+    else
+        local windows = choices("wasapi_process_output_capture", "window")
+        if windows then
+            apps = {}
+            for descriptor in pairs(windows) do
+                -- OBS encodes the title, class and executable as three
+                -- colon-separated fields. Discard the title and class.
+                local exe = descriptor:match("^[^:]*:[^:]*:([^:]+)$")
+                if exe and exe:lower():match("%.exe$") then apps[exe:lower()] = exe end
+            end
+        end
+        microphones = choices("wasapi_input_capture", "device_id")
+        outputs = choices("wasapi_output_capture", "device_id")
+        default_mic = default_endpoint(meters.cc_default_microphone)
+        default_output = default_endpoint(meters.cc_default_output)
+    end
+    if microphones then
+        microphones.default = default_mic and microphones[default_mic] and "Windows default microphone" or nil
+    end
+    catalogue = {apps=apps, microphones=microphones, outputs=outputs,
+                 default_mic=default_mic, default_output=default_output}
+    local rows = {}
+    local displayed_output = default_output
+    if (live or requested or preparing) and recording_mode == "system" then displayed_output = output_id end
+    if outputs and outputs[displayed_output] then table.insert(rows, "output\t" .. outputs[displayed_output]) end
+    if microphones then
+        if apps then table.insert(rows, "mode\tapp") end
+        if outputs then table.insert(rows, "mode\tsystem") end
+        table.insert(rows, "mode\tmic")
+    end
+    for _, field in ipairs({"apps", "microphones"}) do
+        local group = {}
+        for id, name in pairs(catalogue[field] or {}) do
+            if id == "default" then table.insert(rows, field .. "\t" .. id .. "\t" .. name)
+            else table.insert(group, field .. "\t" .. id .. "\t" .. name) end
+        end
+        table.sort(group)
+        for _, row in ipairs(group) do table.insert(rows, row) end
+    end
+    write(control .. "obs.sources", table.concat(rows, "\n") .. "\n")
+end
+
+local function app_connected()
+    -- The process-loopback plugin can attach even while the app is silent.
+    -- Its status distinguishes an unreachable process from quiet call audio.
+    local result = obs.calldata_create()
+    local called = obs.proc_handler_call(obs.obs_source_get_proc_handler(sources[1]), "get_hooked", result)
+    local connected = called and obs.calldata_bool(result, "hooked")
+    obs.calldata_destroy(result)
+    return connected
+end
+
+local function health()
+    if not catalogue.microphones or not catalogue.microphones[microphone_id] then return "mic-missing" end
+    if recording_mode == "app" or recording_mode == "browser" then
+        if not catalogue.apps or not catalogue.apps[app_id] then return "app-missing" end
+        if sources[1] and not fixture_mic and not app_connected() then return "app-unconnected" end
+    elseif recording_mode == "system" and (not catalogue.outputs or not catalogue.outputs[output_id]) then
+        return "output-missing"
+    end
+    return "ok"
 end
 
 local function mic_has_data()
@@ -46,6 +152,8 @@ end
 
 local function status()
     write(control .. "obs.status", phase .. "\n")
+    write(control .. "obs.purpose", (check and "check" or "recording") .. "\n")
+    write(control .. "obs.health", ((preparing or live or requested) and health() or "unknown") .. "\n")
 end
 
 local function clear_sources()
@@ -81,6 +189,17 @@ end
 local function capture_sources(enabled)
     clear_sources()
     if not enabled then return true end
+    refresh_catalogue()
+    if microphone_id == "default" then microphone_id = catalogue.default_mic end
+    if recording_mode == "system" then output_id = catalogue.default_output end
+    local missing = health()
+    if missing ~= "ok" then
+        local messages = {["mic-missing"]="The selected microphone is unavailable. Reconnect it or choose another.",
+                          ["app-missing"]="The selected call app is unavailable. Open it or choose another.",
+                          ["output-missing"]="No Windows playback device is available. Check Sound settings."}
+        start_error = messages[missing]
+        return false
+    end
     if fixture_mic then
         local function media(channel, name, mixers, path)
             return add_source(channel, "ffmpeg_source", name, mixers,
@@ -89,22 +208,17 @@ local function capture_sources(enabled)
         return media(3, "Synthetic microphone", 3, fixture_mic) and
                (recording_mode == "mic-only" or media(1, "Synthetic call", 5, fixture_call))
     end
-    if microphone_id == nil or microphone_id == "default" then
-        local identifier = ffi.new("char[2048]")
-        if meters.cc_default_microphone(identifier, 2048) == 0 then
-            start_error = "No default Windows microphone. Select an input in Windows Sound settings."
-            return false
-        end
-        microphone_id = ffi.string(identifier)
-    end
-    local browser = true
-    if recording_mode == "browser" then
-        browser = add_source(1, "wasapi_process_output_capture", "Firefox call audio", 5,
-                             {window = "Mozilla Firefox:MozillaWindowClass:firefox.exe", priority = 2})
+    local remote = true
+    if recording_mode == "app" or recording_mode == "browser" then
+        local executable = catalogue.apps[app_id]
+        remote = add_source(1, "wasapi_process_output_capture", "Selected app audio", 5,
+                            {window = "CallCapture unused:CallCapture unused:" .. executable, priority = 2})
+    elseif recording_mode == "system" then
+        remote = add_source(1, "wasapi_output_capture", "Computer audio", 5, {device_id=output_id})
     end
     local microphone = add_source(3, "wasapi_input_capture", "Call microphone", 3,
                                   {device_id = microphone_id})
-    return browser and microphone
+    return remote and microphone
 end
 
 local function recording_path()
@@ -119,11 +233,21 @@ end
 
 local function mark_finished()
     if not session_path then return false end
+    if check then
+        local parent, name = session_path:gsub("\\", "/"):lower():match("^(.*)/([^/]+)$")
+        if parent ~= check_directory:gsub("\\", "/"):lower() or not name:match("^check%-.*%.mkv$") then
+            return false
+        end
+    end
     if discard and discard_marked then return true end
-    local marker = session_path .. (discard and ".discard" or ".ready")
-    local ok = write(marker, discard and "CallCapture F4 discard\n" or
-                     "OBS stopped\n" .. recording_mode .. "\n")
-    if discard and ok then discard_marked = true end
+    local suffix = discard and ".discard" or (check and ".check" or ".ready")
+    local extra = recording_mode == "app" and app_id .. "\n" or ""
+    local ok = write(session_path .. suffix, discard and "CallCapture F4 discard\n" or
+                     "OBS stopped\n" .. recording_mode .. "\n" .. extra)
+    if discard and ok then
+        discard_marked = true
+        if check then meters.cc_remove(session_path .. ".check") end
+    end
     return ok
 end
 
@@ -131,8 +255,17 @@ local function reset_session()
     live, stopping, preparing, requested, discard, discard_marked = false, false, false, false, false, false
     stop_since, session_path, start_error, last_mic_stamp = nil, nil, nil, nil
     waiting_for_live_audio = false
+    check, check_started, check_finished = false, nil, nil
     previous_path = obs.obs_frontend_get_last_recording()
     started_at = os.time()
+end
+
+local function choose_destination()
+    local config = obs.obs_frontend_get_profile_config()
+    local folder = check and check_directory or recordings_directory
+    local format = check and "Check-%CCYY-%MM-%DD-%hh-%mm-%ss" or "%CCYY-%MM-%DD/Call-%hh-%mm-%ss"
+    obs.config_set_string(config, "AdvOut", "RecFilePath", folder)
+    obs.config_set_string(config, "Output", "FilenameFormatting", format)
 end
 
 local function request_stop()
@@ -157,6 +290,7 @@ local function event(e)
         phase = discard and "discarding" or "starting"
     elseif e == obs.OBS_FRONTEND_EVENT_RECORDING_STARTED then
         live = true
+        if check then check_started = obs.os_gettime_ns() end
         session_path = recording_path()
         if discard or start_error then
             request_stop()
@@ -185,6 +319,7 @@ local function event(e)
             session_path = last
         end
         local saved = live and (discard or (stopping and not start_error and (not err or err == ""))) and mark_finished()
+        if saved and check then check_finished = os.time() end
         obs.obs_frontend_save()
         live, requested, stopping, waiting_for_live_audio, stop_since = false, false, false, false, nil
         if saved then phase = "idle"
@@ -197,6 +332,23 @@ end
 
 local function poll()
     ticks = ticks + 1
+    -- A refresh request is a separate mailbox, so it can never replace a
+    -- pending save or discard. Fixture controls cannot affect real inputs.
+    local request = ffi.new("char[32]")
+    local changed = meters.cc_read(control .. "obs.refresh", request, 32) > 0
+    if fixture_mic then
+        local size = meters.cc_read(control .. "fixture-health.command", request, 32)
+        if size > 0 then
+            local value = ffi.string(request, size):match("^([%a-]+)%s*$")
+            if value == "ok" or value == "app-missing" or value == "mic-missing" or value == "output-missing" then
+                fixture_health, changed = value, true
+            end
+        end
+    end
+    if changed or ticks % 24 == 1 then refresh_catalogue() end
+    if check_started and live and not stopping and obs.os_gettime_ns() - check_started >= 10000000000 then
+        request_stop()
+    end
     if phase == "recording" then update_levels() end
     if waiting_for_live_audio then
         if mic_has_data() then
@@ -207,14 +359,18 @@ local function poll()
             start_error = "No audio from the selected microphone. Check Windows input."
             request_stop()
         end
-    elseif preparing and mic_has_data() then
+    elseif preparing and mic_has_data() and health() == "ok" then
         preparing, requested = false, true
         started_at = os.time()
         obs.obs_frontend_recording_start()
     elseif (phase == "starting" or (discard and requested and not live)) and os.time() - started_at > 8
        and not obs.obs_frontend_recording_active() then
+        local issue = health()
         capture_sources(false)
-        phase = preparing and "error: No audio from the selected microphone. Check Windows input." or "error: OBS could not start recording"
+        if preparing and (issue == "app-unconnected" or issue == "app-missing") then
+            phase = "error: Could not connect to the selected call app. Reopen it or choose another."
+        elseif preparing then phase = "error: No audio from the selected microphone. Check Windows input."
+        else phase = "error: OBS could not start recording" end
         preparing, requested = false, false
     elseif stop_since and os.time() - stop_since >= 12 then
         if obs.obs_frontend_recording_active() then
@@ -228,14 +384,34 @@ local function poll()
     end
     if ticks % 4 == 0 then status() end
     local command_path = control .. "obs.command"
-    local buffer = ffi.new("char[4096]")
-    local size = meters.cc_read(command_path, buffer, 4096)
+    local buffer = ffi.new("char[8192]")
+    local size = meters.cc_read(command_path, buffer, 8192)
     if size < 1 then return end
     local text = ffi.string(buffer, size):gsub("\r", "")
-    local command, issued, input_id, requested_mode, token =
-        text:match("^([^\n]+)\n(%d+)\n([^\n]*)\n([^\n]+)\n(%d+)\n?$")
+    local command, issued, input_id, requested_mode, token, selection =
+        text:match("^([^\n]+)\n(%d+)\n([^\n]*)\n([^\n]+)\n(%d+)\n([^\n]*)\n?$")
+    if not command then
+        command, issued, input_id, requested_mode, token =
+            text:match("^([^\n]+)\n(%d+)\n([^\n]*)\n([^\n]+)\n(%d+)\n?$")
+    end
     issued = tonumber(issued)
     if not issued or math.abs(os.time() - issued) > 3 then return end
+    if command == "discard-check" and check then
+        -- The ten-second timer can already have asked OBS to stop, or OBS can
+        -- have closed the file before this poll sees F4. Preserve the discard
+        -- before removing the playable receipt. Never apply this command
+        -- to a normal call, even if a stale panel sends it during recording.
+        if stopping then
+            discard = true
+            if session_path then mark_finished() end
+            phase = "discarding"
+        elseif phase == "idle" and check_finished and issued <= check_finished + 3 then
+            discard = true
+            if not mark_finished() then phase = "error: Could not confirm sound check discard." end
+        else
+            command = "discard"
+        end
+    end
     if command == "quit" and not live and not preparing and not requested and not obs.obs_frontend_recording_active() then
         meters.cc_exit()
     elseif command == "discard" and preparing then
@@ -252,13 +428,17 @@ local function poll()
            (phase == "recording" or phase == "discard delayed" or phase == "save delayed") then
         discard = discard or command == "discard"
         request_stop()
-    elseif command == "start" and (requested_mode == "browser" or requested_mode == "mic-only") and
+    elseif (command == "start" or command == "check") and
+           (requested_mode == "app" or requested_mode == "system" or requested_mode == "browser" or requested_mode == "mic-only") and
            (phase == "idle" or phase:match("^error:")) and
            not obs.obs_frontend_recording_active() then
         reset_session()
-        microphone_id = input_id ~= "" and input_id or nil
+        check = command == "check"
+        microphone_id = input_id ~= "" and input_id or "default"
+        app_id = requested_mode == "browser" and "firefox.exe" or selection
         recording_mode = requested_mode
         if capture_sources(true) then
+            choose_destination()
             preparing = true
             phase = "starting"
         else
@@ -278,6 +458,8 @@ end
 
 function script_load(settings)
     control = obs.obs_data_get_string(settings, "control_directory") .. "/"
+    recordings_directory = obs.obs_data_get_string(settings, "recordings_directory")
+    check_directory = obs.obs_data_get_string(settings, "check_directory")
     fixture_mic = obs.obs_data_get_string(settings, "fixture_mic")
     fixture_call = obs.obs_data_get_string(settings, "fixture_call")
     if fixture_mic == "" and fixture_call == "" then
@@ -304,7 +486,8 @@ function script_load(settings)
         local signatures = {meter_start="void(*)(void)", meter_stop="void(*)(void)",
             meter_peak="int(*)(unsigned)", cc_read="int(*)(const char*,char*,unsigned)",
             cc_write="int(*)(const char*,const char*,unsigned)", cc_remove="void(*)(const char*)",
-            cc_exit="void(*)(void)", cc_default_microphone="int(*)(char*,int)"}
+            cc_exit="void(*)(void)", cc_default_microphone="int(*)(char*,int)",
+            cc_default_output="int(*)(char*,int)"}
         for name, signature in pairs(signatures) do
             local pointer = ffi.C.GetProcAddress(handle, name)
             assert(pointer ~= nil, "missing bridge function " .. name)

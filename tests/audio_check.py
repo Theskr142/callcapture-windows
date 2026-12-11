@@ -1,7 +1,7 @@
 """Generate synthetic speech, then verify a real packaged OBS MKV and transcript.
 
     python tests/audio_check.py generate scratch/media
-    python tests/audio_check.py verify scratch/media recording.mkv transcript.txt --mode browser
+    python tests/audio_check.py verify scratch/media recording.mkv transcript.txt --mode app
 """
 
 import argparse
@@ -21,7 +21,7 @@ DURATION = 17
 # Disjoint utterances, different Windows voices and several seconds of silence.
 CUES = {
     'microphone': (2.0, 'The blue bicycle is parked beside the river.', {'blue', 'bicycle', 'river'}),
-    'firefox': (9.0, 'The orange rocket is flying above the mountains.', {'orange', 'rocket', 'mountains'}),
+    'call': (6.5, 'The orange rocket is flying above the mountains.', {'orange', 'rocket', 'mountains'}),
 }
 
 
@@ -126,24 +126,39 @@ def seconds(value):
 
 
 def verify(directory, source, transcript, mode):
-    mix, mic, browser = [decoded(source, i) for i in range(3)]
-    refs = {name: samples_from_wav(directory / (name + '.wav')) for name in CUES}
+    inputs = {name: directory / (name + '.wav') for name in CUES}
+    legacy_call = not inputs['call'].exists() and (directory / 'firefox.wav').is_file()
+    if legacy_call:
+        inputs['call'] = directory / 'firefox.wav'
+    with av.open(str(source)) as container:
+        titles = [stream.metadata.get('title') for stream in container.streams.audio]
+    expected = ['Call mix', 'Microphone', 'Firefox' if legacy_call else 'Call audio']
+    if titles != expected:
+        raise AssertionError(f'Unexpected MKV track labels: {titles}.')
+    mix, mic, call = [decoded(source, i) for i in range(3)]
+    refs = {name: samples_from_wav(path) for name, path in inputs.items()}
     pattern = re.compile(r'^\[(\d\d+:\d\d:\d\d\.\d{3}) to (\d\d+:\d\d:\d\d\.\d{3})\] (.+)$', re.M)
     text = transcript.read_text(encoding='utf-8')
     segments = [(seconds(start), seconds(end), set(re.findall(r'[a-z]+', line.lower())))
                 for start, end, line in pattern.findall(text)]
     if not segments:
         raise AssertionError('No timestamped speech segments in the transcript.')
-    for name, actual, other in [('microphone', mic, browser), ('firefox', browser, mic)]:
+    if mode == 'app' and 'synthetic-call.exe' not in text.lower():
+        raise AssertionError('Transcript does not identify the selected calling application.')
+    if mode == 'system' and 'computer audio' not in text.lower():
+        raise AssertionError('Transcript does not identify computer audio.')
+    for name, actual, other in [('microphone', mic, call), ('call', call, mic)]:
         offset, _, words = CUES[name]
-        if name == 'firefox' and mode == 'mic':
+        if name == 'call' and legacy_call:
+            offset = 9.0
+        if name == 'call' and mode == 'mic':
             if max(abs(actual)) > 0.003:
-                raise AssertionError('Excluded Firefox track contains audible audio.')
+                raise AssertionError('Excluded call track contains audible audio.')
             if any(words & segment_words for _, _, segment_words in segments):
-                raise AssertionError('Excluded Firefox words appear in the transcript.')
+                raise AssertionError('Excluded call words appear in the transcript.')
             if match(mix, refs[name])[0] > 0.20:
-                raise AssertionError('Excluded Firefox speech appears in the mix.')
-            print('Firefox excluded from the microphone-only audio and transcript.')
+                raise AssertionError('Excluded call speech appears in the mix.')
+            print('Call audio excluded from the microphone-only audio and transcript.')
             continue
         score, start, end = match(actual, refs[name])
         mixed, mix_start, _ = match(mix, refs[name])
@@ -167,7 +182,7 @@ if __name__ == '__main__':
     check.add_argument('directory', type=Path)
     check.add_argument('recording', type=Path)
     check.add_argument('transcript', type=Path)
-    check.add_argument('--mode', choices=['browser', 'mic'], required=True)
+    check.add_argument('--mode', choices=['app', 'system', 'mic', 'browser'], required=True)
     args = parser.parse_args()
     if args.operation == 'generate':
         generate(args.directory)

@@ -85,7 +85,7 @@ def duration_of(source):
     import av
     with av.open(str(source)) as container:
         if not container.duration or len(container.streams.audio) != 3:
-            raise ValueError('Expected a finished MKV with mix, microphone and Firefox tracks.')
+            raise ValueError('Expected a finished MKV with mix, microphone and call audio tracks.')
         duration = container.duration / av.time_base
         stream = container.streams.audio[0]
         container.seek(int(max(duration - 5, 0) / stream.time_base), stream=stream)
@@ -169,14 +169,17 @@ def audio_blocks(source, track):
         yield offset / RATE, np.concatenate(pieces)
 
 
-def transcribe(source, model_dir, mode):
+def transcribe(source, model_dir, mode, app_name=None):
     for name in MODEL_FILES:
         if not (model_dir / name).is_file():
             raise ValueError(f'Missing local model file {name}. Follow the model repair command in README.md.')
     duration = duration_of(source)
-    inputs = [(1, 'microphone')] if mode == 'mic' else [(1, 'microphone'), (2, 'Firefox')]
+    call_label = {'browser': 'Firefox', 'system': 'computer audio', 'app': app_name or 'selected app'}.get(mode)
+    inputs = [(1, 'microphone')]
+    if call_label:
+        inputs.append((2, call_label))
     quiet = [label for track, label in inputs if not has_signal(source, track, duration)]
-    mode_name = 'Microphone only' if mode == 'mic' else 'Microphone + Firefox'
+    mode_name = 'Microphone + ' + call_label if call_label else 'Microphone only'
     lines = [f'Recording: {source.name}', f'Audio mode: {mode_name}',
              'Engine: faster-whisper small.en (English, CPU)',
              'Machine transcript. Check important names, numbers and dates against the audio.']
@@ -207,7 +210,8 @@ def main():
     parser.add_argument('--input', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--model', type=Path, required=True)
-    parser.add_argument('--mode', choices=('browser', 'mic'), required=True)
+    parser.add_argument('--mode', choices=('browser', 'app', 'system', 'mic'), required=True)
+    parser.add_argument('--app-name', help='Application selected when the call was recorded')
     args = parser.parse_args()
     output = args.output.resolve()
     if args.input.suffix.lower() != '.mkv' or output.suffix.lower() != '.txt':
@@ -218,7 +222,7 @@ def main():
         with output_lock(output):
             if output.is_file():
                 return 0
-            text = transcribe(args.input, args.model.resolve(), args.mode)
+            text = transcribe(args.input, args.model.resolve(), args.mode, args.app_name)
             partial = output.with_suffix('.txt.partial')
             with partial.open('w', encoding='utf-8', newline='\n') as stream:
                 stream.write(text)
