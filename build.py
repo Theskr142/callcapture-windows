@@ -7,13 +7,13 @@ import zipfile
 
 
 ROOT = Path(__file__).resolve().parent
-VERSION = "0.2.0-rc.2"
+VERSION = "0.2.0-rc.3"
 PACKAGE = f"CallCapture-for-Windows-{VERSION}-x64"
 FILES = (
     "Setup.cmd", "Start CallCapture.cmd", "Uninstall.cmd", "setup_callcapture.py",
     "README.md", "LICENSE", "THIRD-PARTY.md", "requirements-win-x64.txt",
     "app/main.py", "app/panel.py", "app/recorder.py", "app/runtime.py", "app/windows.py",
-    "app/worker.py", "app/install_model.py", "app/soundcheck.py",
+    "app/worker.py", "app/install_model.py", "app/soundcheck.py", "app/CallCapture.ico",
     "capture/__init__.py", "capture/backend.py", "capture/obs_control.lua",
     "capture/meter_bridge.dll", "capture/meter_bridge.c", "capture/build-bridge.ps1", "capture/MINGW-NOTICE.txt",
 )
@@ -37,7 +37,7 @@ def build():
             content = (ROOT / name).read_bytes()
             if name.endswith(".cmd"):
                 content = content.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
-            elif not name.endswith(".dll"):
+            elif not name.endswith((".dll", ".ico")):
                 content = content.replace(b"\r\n", b"\n")
             manifest[name] = hashlib.sha256(content).hexdigest()
             write(bundle, name, content)

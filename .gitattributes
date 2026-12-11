@@ -1,5 +1,6 @@
 * text=auto eol=lf
 *.cmd text eol=crlf
 *.dll binary
+*.ico binary
 *.png binary
 capture/MINGW-NOTICE.txt -whitespace

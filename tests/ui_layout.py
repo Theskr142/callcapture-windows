@@ -37,6 +37,15 @@ def main():
         assert rect.left == max(work.left, work.right - margin - (rect.right - rect.left)), (rect.left, work.right)
         assert rect.top == max(work.top, work.bottom - margin - (rect.bottom - rect.top)), (rect.top, work.bottom)
 
+    def assert_fits(parent):
+        for widget in parent.winfo_children():
+            if isinstance(widget, tk.Menu) or not widget.winfo_ismapped():
+                continue
+            x, y = widget.winfo_x(), widget.winfo_y()
+            assert 0 <= x <= parent.winfo_width() + 1 - widget.winfo_width(), (widget, x, parent.winfo_width())
+            assert 0 <= y <= parent.winfo_height() + 1 - widget.winfo_height(), (widget, y, parent.winfo_height())
+            assert_fits(widget)
+
     phases = ("idle", "starting", "recording", "stopping", "discarding", "offline", "connection lost",
               "save delayed", "discard delayed", "stop unconfirmed", "error: No microphone samples")
     checks = 0
@@ -50,6 +59,7 @@ def main():
             panel.show()
             window.update()
             assert_corner(window)
+            assert not panel.expanded and not panel.settings_frame.winfo_ismapped()
             state = dict(levels=(-12.0, -20.0), warning="", hotkeys=[], worker_pid=None,
                          elapsed=76, last_notice="", failed_count=0, modes=list(MODES),
                          apps=[{"id": "example.exe", "label": "Example Browser"}], app_id="example.exe",
@@ -62,8 +72,29 @@ def main():
                 for mode in MODES:
                     state.update(phase=phase, mode=mode)
                     panel.update(state)
+                    panel.set_expanded(False)
                     window.update()
                     assert_corner(window)
+                    assert_fits(window)
+                    assert panel.clock.winfo_ismapped() and panel.status.winfo_ismapped()
+                    assert panel.primary.winfo_ismapped() and panel.settings_button.winfo_ismapped()
+                    assert not any(widget.winfo_ismapped() for widget in (panel.mode, panel.app.box,
+                                   panel.microphone.box, panel.check, panel.refresh, panel.toggle_keys))
+                    for (_, graph, _), activity in zip(panel.meters, panel.activity):
+                        assert graph.winfo_ismapped() and activity.winfo_ismapped()
+                        assert graph.winfo_width() >= window.winfo_pixels("1.5i"), (scale, graph.winfo_width())
+                    if phase == "idle" and mode == "app":
+                        compact_size = (window.winfo_width(), window.winfo_height())
+                        assert panel.source_summary.winfo_ismapped() and panel.source_summary["text"]
+                    panel.settings_button.invoke()
+                    window.update()
+                    assert panel.expanded and panel.settings_frame.winfo_ismapped()
+                    assert panel.settings_button.winfo_ismapped() and panel.microphone.box.winfo_ismapped()
+                    assert_corner(window)
+                    assert_fits(window)
+                    if phase == "idle" and mode == "app":
+                        expanded_size = (window.winfo_width(), window.winfo_height())
+                        assert compact_size[1] < expanded_size[1] / 2, (compact_size, expanded_size)
                     ready = phase == "idle" or phase.startswith("error:")
                     assert str(panel.primary["state"]) == ("normal" if ready or phase in ("recording", "save delayed")
                                                            else "disabled")
@@ -81,18 +112,7 @@ def main():
                         assert panel.activity[1]["text"] == "Off"
                     elif phase == "recording":
                         assert panel.activity[1]["text"] == "Heard 6s ago"
-                    parents = [window]
-                    while parents:
-                        parent = parents.pop()
-                        for widget in parent.winfo_children():
-                            if isinstance(widget, tk.Menu) or not widget.winfo_ismapped():
-                                continue
-                            x, y = widget.winfo_x(), widget.winfo_y()
-                            assert x >= 0 and y >= 0, (scale, phase, widget)
-                            assert x + widget.winfo_width() <= parent.winfo_width() + 1, (scale, phase, widget)
-                            assert y + widget.winfo_height() <= parent.winfo_height() + 1, (scale, phase, widget)
-                            parents.append(widget)
-                    checks += 1
+                    checks += 2
             state.update(phase="idle", mode="app")
             panel.update(state)
             panel.app.box.event_generate("<<ComboboxSelected>>")
@@ -108,6 +128,8 @@ def main():
 
             state.update(phase="recording", sound_check=True, last_heard=(0, None))
             title, _ = panel.update(state)
+            window.update()
+            assert panel.expanded and panel.check.winfo_ismapped(), "Recording a sound check closed Settings"
             assert "Recording sound check" in title
             assert panel.check["text"] == "Finish check"
             assert panel.activity[1]["text"] == "Not heard yet"
@@ -116,11 +138,23 @@ def main():
             assert events[-1] == "save"
 
             state.update(sound_check=False, warning="The selected app closed. Save the recording.")
+            panel.set_expanded(False)
             title, _ = panel.update(state)
+            window.update()
+            assert panel.source_summary.winfo_ismapped() and "app closed" in panel.source_summary["text"].lower()
             assert "Check sources" in title and panel.detail["text"] == state["warning"]
             assert str(panel.primary["state"]) == "normal"
+            for levels, moving in (((-6, -90), (True, False)), ((-90, -3), (False, True))):
+                state.update(levels=levels)
+                panel.update(state)
+                for (_, graph, fill), active in zip(panel.meters, moving):
+                    assert graph.winfo_ismapped()
+                    length = graph.coords(fill)[2]
+                    assert length > graph.winfo_width() * .8 if active else length == 0
             state.update(phase="idle", warning="", apps=[], can_start=False, can_replay_check=False)
             panel.update(state)
+            panel.settings_button.invoke()
+            window.update()
             assert panel.app.box.get() == "Call app unavailable"
             assert str(panel.app.box["state"]) == str(panel.primary["state"]) == "disabled"
             assert str(panel.check["state"]) == str(panel.play["state"]) == "disabled"
@@ -139,17 +173,25 @@ def main():
             moved = panel_frame(window)
             assert (moved.left, moved.top) == (32, 48), (moved.left, moved.top)
             for hide in (window.withdraw, window.iconify):
+                panel.set_expanded(True)
                 hide()
                 window.update()
                 state.update(phase="starting")
                 panel.update(state)
                 window.update()
                 assert window.state() == "normal" and window.winfo_ismapped()
+                assert not panel.expanded and not panel.settings_frame.winfo_ismapped()
                 assert_corner(window)
                 state.update(phase="idle")
                 panel.update(state)
                 window.update()
-            print(f"{scale:.0%}: panel size {window.winfo_width()} x {window.winfo_height()}")
+            panel.settings_button.invoke()
+            assert panel.expanded
+            window.withdraw()
+            panel.show()
+            window.update()
+            assert not panel.expanded and not panel.settings_frame.winfo_ismapped()
+            print(f"{scale:.0%}: compact {compact_size}, Settings {expanded_size}")
         finally:
             window.destroy()
     print(f"{checks} layout/state checks passed.")

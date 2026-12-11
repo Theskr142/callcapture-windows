@@ -85,6 +85,7 @@ thread_first = api(k, "Thread32First", w.BOOL, w.HANDLE, c.POINTER(ThreadEntry))
 thread_next = api(k, "Thread32Next", w.BOOL, w.HANDLE, c.POINTER(ThreadEntry))
 post_thread = api(u, "PostThreadMessageW", w.BOOL, w.DWORD, w.UINT, w.WPARAM, w.LPARAM)
 post_window = api(u, "PostMessageW", w.BOOL, w.HWND, w.UINT, w.WPARAM, w.LPARAM)
+send_window = api(u, "SendMessageW", w.LPARAM, w.HWND, w.UINT, w.WPARAM, w.LPARAM)
 window_pid = api(u, "GetWindowThreadProcessId", w.DWORD, w.HWND, c.POINTER(w.DWORD))
 title = api(u, "GetWindowTextW", c.c_int, w.HWND, w.LPWSTR, c.c_int)
 callback = c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
@@ -105,6 +106,38 @@ def until(fn, condition, timeout=30):
             return result
         time.sleep(.04)
     raise AssertionError("Timeout waiting for " + condition)
+
+
+def assert_window_icons(hwnd):
+    # Read the actual small and large images returned by the installed window.
+    # A generic Python or Tk icon also has a valid handle, so sample the mint badge.
+    class IconInfo(c.Structure):
+        _fields_ = [("icon", w.BOOL), ("x", w.DWORD), ("y", w.DWORD),
+                    ("mask", w.HBITMAP), ("color", w.HBITMAP)]
+
+    gdi = c.WinDLL("gdi32", use_last_error=True)
+    get_info = api(u, "GetIconInfo", w.BOOL, w.HICON, c.POINTER(IconInfo))
+    create_dc = api(gdi, "CreateCompatibleDC", w.HDC, w.HDC)
+    select = api(gdi, "SelectObject", w.HANDLE, w.HDC, w.HANDLE)
+    get_pixel = api(gdi, "GetPixel", w.DWORD, w.HDC, c.c_int, c.c_int)
+    delete_object = api(gdi, "DeleteObject", w.BOOL, w.HANDLE)
+    delete_dc = api(gdi, "DeleteDC", w.BOOL, w.HDC)
+    for size in (0, 1):  # WM_GETICON ICON_SMALL and ICON_BIG
+        handle = checked(send_window(hwnd, 0x7F, size, 0))
+        info = IconInfo()
+        checked(get_info(handle, c.byref(info)))
+        dc = checked(create_dc(None))
+        try:
+            checked(select(dc, info.color))
+            # Windows places an icon's hotspot at its center. Sample the fill
+            # one quarter across the entire bitmap, above the waveform glyph.
+            color = get_pixel(dc, info.x // 2, info.y // 2)
+            rgb = tuple((color >> shift) & 255 for shift in (0, 8, 16))
+            assert all(abs(a - b) < 30 for a, b in zip(rgb, (102, 230, 193))), (size, rgb)
+        finally:
+            delete_dc(dc)
+            delete_object(info.color)
+            delete_object(info.mask)
 
 
 class InstalledPanel:
@@ -165,6 +198,7 @@ class InstalledPanel:
         state = until(own_ready, "fresh installed panel and dedicated OBS", 65)
         assert state["hotkeys"] == ["F5", "F4"] and state["panel_visible"], state
         self.hwnd = until(self.window, "the installed status window on the private desktop")
+        assert_window_icons(self.hwnd)
         print("PASS installed panel and dedicated OBS ready; F5/F4 registered on the private desktop;",
               f"tray_visible={state['tray_visible']}", flush=True)
 

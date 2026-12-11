@@ -55,10 +55,15 @@ def read_bundle():
 
 
 def shortcut(home, create):
-    # Use the Windows known folder, including when Start Menu is redirected.
+    # -I omits the installer directory from sys.path. Load the bundled shell integration.
+    sys.path.insert(0, str(BUNDLE / "app"))
+    from windows import known_folder, set_shortcut_identity
+    sys.path.pop(0)
+    programs = known_folder("A77F5D77-2E2B-44C3-A6A2-ABA601054A51")
+    link = programs / "CallCapture for Windows.lnk"
     script = r"""
     $ErrorActionPreference='Stop'
-    $p=Join-Path ([Environment]::GetFolderPath('Programs')) 'CallCapture for Windows.lnk'
+    $p=$env:CC_SHORTCUT_PATH
     $w=New-Object -ComObject WScript.Shell
     $path=Join-Path $env:CC_SHORTCUT_HOME 'venv\Scripts\pythonw.exe'
     if (Test-Path -LiteralPath $p) {
@@ -68,17 +73,28 @@ def shortcut(home, create):
         }
     }
     if ($env:CC_SHORTCUT_CREATE -eq '1') {
-        $s=$w.CreateShortcut($p)
+        $s=$w.CreateShortcut($env:CC_SHORTCUT_STAGING)
         $s.TargetPath=$path
         $s.Arguments=('"'+(Join-Path $env:CC_SHORTCUT_HOME 'app\main.py')+'" --home "'+$env:CC_SHORTCUT_HOME+'"')
         $s.WorkingDirectory=$env:CC_SHORTCUT_HOME
         $s.Description='Open the CallCapture recording panel'
+        $s.IconLocation=((Join-Path $env:CC_SHORTCUT_HOME 'app\CallCapture.ico')+',0')
         $s.Save()
     } elseif (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p }
     """
-    env = dict(os.environ, CC_SHORTCUT_HOME=str(home), CC_SHORTCUT_CREATE=str(int(create)))
-    subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script],
-                   env=env, check=True, creationflags=subprocess.CREATE_NO_WINDOW)
+    env = dict(os.environ, CC_SHORTCUT_HOME=str(home), CC_SHORTCUT_CREATE=str(int(create)),
+               CC_SHORTCUT_PATH=str(link))
+    command = ["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", script]
+    if not create:
+        subprocess.run(command, env=env, check=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        return
+    # Publish only after the relevant launch command, icon and app identity are all saved.
+    with tempfile.TemporaryDirectory(prefix="CallCapture-", dir=programs) as stage:
+        staged_link = Path(stage) / link.name
+        env["CC_SHORTCUT_STAGING"] = str(staged_link)
+        subprocess.run(command, env=env, check=True, creationflags=subprocess.CREATE_NO_WINDOW)
+        set_shortcut_identity(staged_link)
+        staged_link.replace(link)
 
 
 def prerequisites():

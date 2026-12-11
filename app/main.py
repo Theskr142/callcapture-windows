@@ -13,7 +13,7 @@ import uuid
 
 from runtime import Archive, read_json, send_action, write_json
 from soundcheck import SoundCheck
-from windows import documents, Hotkeys, Instance, parse_hotkeys
+from windows import bind_taskbar_relaunch, documents, Hotkeys, Instance, parse_hotkeys, set_app_identity
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from capture import backend
@@ -397,8 +397,10 @@ def main():
         log.setLevel(logging.INFO)
         log.addHandler(handler)
         import tkinter as tk
+        set_app_identity()
         window = tk.Tk()
         window.withdraw()  # Let Panel.show position the initial window before it becomes visible.
+        clear_taskbar = bind_taskbar_relaunch(window)
         app = None
         try:
             app = Controller(window, home, data, args)
@@ -406,6 +408,7 @@ def main():
         finally:
             if app is not None:
                 app.close()
+            clear_taskbar()
             window.destroy()
     finally:
         instance.close()

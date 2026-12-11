@@ -2,9 +2,13 @@
 
 import ctypes
 from ctypes import wintypes
+from contextlib import contextmanager
 import hashlib
+import logging
 import os
 from pathlib import Path
+import subprocess
+import sys
 import threading
 from uuid import UUID
 
@@ -22,6 +26,116 @@ user32.RegisterHotKey.argtypes = (wintypes.HWND, ctypes.c_int, wintypes.UINT, wi
 user32.UnregisterHotKey.argtypes = (wintypes.HWND, ctypes.c_int)
 user32.PostThreadMessageW.argtypes = (wintypes.DWORD, wintypes.UINT, wintypes.WPARAM, wintypes.LPARAM)
 user32.GetMessageW.argtypes = (ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT)
+
+APP_ID = "CallCapture.Windows.Recorder"
+APP_ICON = Path(__file__).resolve().with_name("CallCapture.ico")
+shell = ctypes.OleDLL("shell32")
+shell.SetCurrentProcessExplicitAppUserModelID.argtypes = (wintypes.LPCWSTR,)
+
+
+def set_app_identity():
+    """Opt the Python-hosted recorder into its own Windows taskbar group before Tk opens."""
+    shell.SetCurrentProcessExplicitAppUserModelID(APP_ID)
+
+
+class PropertyKey(ctypes.Structure):
+    _fields_ = [("format", ctypes.c_byte * 16), ("id", wintypes.DWORD)]
+
+
+class StringProperty(ctypes.Structure):
+    # PROPVARIANT is 24 bytes on x64. Its union starts at byte 8.
+    _fields_ = [("type", wintypes.WORD), ("reserved", wintypes.WORD * 3),
+                ("value", wintypes.LPWSTR), ("padding", ctypes.c_void_p)]
+
+
+PROPERTY_STORE_ID = UUID("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99").bytes_le
+PropertyStore = ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))
+shell.SHGetPropertyStoreForWindow.argtypes = (wintypes.HWND, ctypes.c_void_p, ctypes.POINTER(PropertyStore))
+shell.SHGetPropertyStoreFromParsingName.argtypes = (wintypes.LPCWSTR, ctypes.c_void_p, wintypes.DWORD,
+                                                    ctypes.c_void_p, ctypes.POINTER(PropertyStore))
+property_key = ctypes.OleDLL("propsys").PSGetPropertyKeyFromName
+property_key.argtypes = (wintypes.LPCWSTR, ctypes.POINTER(PropertyKey))
+
+
+@contextmanager
+def _shell_apartment():
+    ctypes.OleDLL("ole32").CoInitialize(None)
+    try:
+        yield
+    finally:
+        ctypes.windll.ole32.CoUninitialize()
+
+
+def _write_properties(store, properties):
+    # IPropertyStore::SetValue and Commit, and IUnknown::Release.
+    vtable = store.contents
+    set_value = ctypes.WINFUNCTYPE(ctypes.HRESULT, PropertyStore, ctypes.POINTER(PropertyKey),
+                                   ctypes.POINTER(StringProperty))(vtable[6])
+    commit = ctypes.WINFUNCTYPE(ctypes.HRESULT, PropertyStore)(vtable[7])
+    release = ctypes.WINFUNCTYPE(wintypes.ULONG, PropertyStore)(vtable[2])
+    try:
+        for name, text in properties.items():
+            key = PropertyKey()
+            property_key(name, ctypes.byref(key))
+            value = StringProperty(type=31, value=text) if text is not None else StringProperty()
+            set_value(store, ctypes.byref(key), ctypes.byref(value))
+        commit(store)
+    finally:
+        release(store)
+
+
+def set_shortcut_identity(link):
+    """Associate an existing .lnk with the same taskbar group as the running recorder."""
+    with _shell_apartment():
+        store = PropertyStore()
+        shell.SHGetPropertyStoreFromParsingName(str(link), None, 2, PROPERTY_STORE_ID, ctypes.byref(store))
+        _write_properties(store, {"System.AppUserModel.ID": APP_ID})
+
+
+def set_taskbar_relaunch(hwnd, *, clear=False):
+    """Supply the shell's name, artwork and launch command even without an installed shortcut."""
+    python = Path(sys.executable).with_name("pythonw.exe")
+    command = subprocess.list2cmdline([str(python), str(Path(sys.argv[0]).resolve()), *sys.argv[1:]])
+    fields = {"System.AppUserModel.RelaunchCommand": command,
+              "System.AppUserModel.RelaunchDisplayNameResource": "CallCapture for Windows",
+              "System.AppUserModel.RelaunchIconResource": f"{APP_ICON},0",
+              "System.AppUserModel.ID": APP_ID}
+    with _shell_apartment():
+        store = PropertyStore()
+        shell.SHGetPropertyStoreForWindow(hwnd, PROPERTY_STORE_ID, ctypes.byref(store))
+        _write_properties(store, dict.fromkeys(fields) if clear else fields)
+
+
+def bind_taskbar_relaunch(window):
+    """Set metadata on Tk's outer HWND before display; refresh if Tk replaces the frame."""
+    branded = None
+    log = logging.getLogger("callcapture")
+
+    def apply(event=None):
+        nonlocal branded
+        if event is not None and event.widget is not window:
+            return
+        hwnd = int(window.frame(), 16)
+        if hwnd != branded:
+            try:
+                set_taskbar_relaunch(hwnd)
+                branded = hwnd
+            except OSError:
+                log.exception("Could not set taskbar launch information")
+
+    window.update_idletasks()
+    apply()
+    binding = window.bind("<Map>", apply, add="+")
+
+    def clear():
+        window.unbind("<Map>", binding)
+        if branded is not None and branded == int(window.frame(), 16):
+            try:
+                set_taskbar_relaunch(branded, clear=True)
+            except OSError:
+                log.exception("Could not clear taskbar launch information")
+
+    return clear
 
 
 class MonitorInfo(ctypes.Structure):
@@ -71,17 +185,20 @@ class Instance:
         kernel.CloseHandle(self.handle)
 
 
-def documents():
-    # FOLDERID_Documents also follows a user-selected or redirected Documents folder.
-    shell = ctypes.OleDLL("shell32")
+def known_folder(folder_id):
     locate = shell.SHGetKnownFolderPath
     locate.argtypes = (ctypes.c_void_p, wintypes.DWORD, wintypes.HANDLE, ctypes.POINTER(ctypes.c_void_p))
     pointer = ctypes.c_void_p()
-    locate(UUID("FDD39AD0-238F-46AF-ADB4-6C85480369C7").bytes_le, 0, None, ctypes.byref(pointer))
+    locate(UUID(folder_id).bytes_le, 0, None, ctypes.byref(pointer))
     try:
         return Path(ctypes.wstring_at(pointer))
     finally:
         ctypes.windll.ole32.CoTaskMemFree(pointer)
+
+
+def documents():
+    # FOLDERID_Documents also follows a user-selected or redirected Documents folder.
+    return known_folder("FDD39AD0-238F-46AF-ADB4-6C85480369C7")
 
 
 def delete_when_closed(path):

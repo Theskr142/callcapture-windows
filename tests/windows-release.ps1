@@ -30,6 +30,15 @@ if ($TestStartMenu) {
     if (!(Test-Path -LiteralPath $shortcutPath) -or $shortcut.TargetPath -ne (Join-Path $appHome 'venv\Scripts\pythonw.exe')) {
         throw 'Start menu shortcut is missing or points outside this install'
     }
+    $expectedIcon = Join-Path $appHome 'app\CallCapture.ico'
+    if (!(Test-Path -LiteralPath $expectedIcon) -or $shortcut.IconLocation -ne "$expectedIcon,0") {
+        throw "Start menu shortcut has the wrong icon: $($shortcut.IconLocation)"
+    }
+    $folder = (New-Object -ComObject Shell.Application).NameSpace([Environment]::GetFolderPath('Programs'))
+    $link = $folder.ParseName([IO.Path]::GetFileName($shortcutPath))
+    if ($link.ExtendedProperty('System.AppUserModel.ID') -ne 'CallCapture.Windows.Recorder') {
+        throw 'Start menu shortcut is missing the recorder taskbar identity'
+    }
 }
 $installedPython = Join-Path $appHome 'venv\Scripts\python.exe'
 & $installedPython -I -m pip check

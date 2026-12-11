@@ -4,10 +4,10 @@ import logging
 import tkinter as tk
 from tkinter import ttk
 
-from PIL import Image, ImageDraw, ImageTk
+from PIL import Image, ImageDraw
 import pystray
 
-from windows import dock_panel, user32
+from windows import APP_ICON, dock_panel, user32
 
 
 INK = "#192a33"
@@ -147,8 +147,8 @@ class Panel:
         root.title("CallCapture for Windows")
         root.resizable(False, False)
         root.configure(background=PAPER)
-        self.logo = ImageTk.PhotoImage(badge("ready"))
-        root.iconphoto(True, self.logo)
+        root.iconbitmap(default=str(APP_ICON))
+        root.iconbitmap(str(APP_ICON))
         root.option_add("*Font", ("Segoe UI", 10))
         style = ttk.Style(root)
         style.theme_use("clam")
@@ -161,21 +161,53 @@ class Panel:
         style.configure("TCheckbutton", background=PAPER, foreground=INK, font=("Segoe UI", 9))
         style.map("TCheckbutton", background=[("active", PAPER)])
 
-        header = tk.Frame(root, bg=INK, padx=18, pady=9)
+        header = tk.Frame(root, bg=INK, padx=11, pady=5)
         header.pack(fill="x")
         line = tk.Frame(header, bg=INK)
         line.pack(fill="x")
-        tk.Label(line, text="CallCapture", bg=INK, fg=WHITE, anchor="w",
-                 font=("Segoe UI", 15, "bold")).pack(side="left")
         self.clock = tk.Label(line, text="00:00", bg=INK, fg="#c8d7d9",
-                              font=("Consolas", 13))
+                              font=("Consolas", 12))
         self.clock.pack(side="right")
-        self.status = tk.Label(header, text="Connecting to recorder", bg=INK, fg=AMBER,
-                               anchor="w", font=("Segoe UI", 12, "bold"))
-        self.status.pack(fill="x", pady=(2, 0))
+        self.status = tk.Label(line, text="Connecting to OBS", bg=INK, fg=AMBER,
+                               anchor="w", width=1, font=("Segoe UI", 11, "bold"))
+        self.status.pack(side="left", fill="x", expand=True)
+        self.source_summary = tk.Label(header, text=MODES.get(mode, ""), width=1, bg=INK,
+                                       fg="#c8d7d9", anchor="w", font=("Segoe UI", 9))
+        self.source_summary.pack(fill="x")
 
-        body = tk.Frame(root, bg=PAPER, padx=18, pady=9)
-        body.pack(fill="both", expand=True)
+        meters = tk.Frame(root, bg="#223641", padx=10, pady=5)
+        meters.pack(fill="x")
+        self.meters = []
+        self.activity = []
+        for title, color in (("Microphone", TEAL), ("App audio", "#89baff")):
+            row = tk.Frame(meters, bg=meters["bg"])
+            row.pack(fill="x", pady=1)
+            label = tk.Label(row, text=title, bg=row["bg"], fg=WHITE, width=13,
+                             anchor="w", font=("Segoe UI", 9))
+            label.pack(side="left")
+            graph = tk.Canvas(row, bg="#415866", width="1.60i", height=7, highlightthickness=0)
+            graph.pack(side="left", expand=True, fill="x")
+            fill = graph.create_rectangle(0, 0, 0, 7, fill=color, outline="")
+            self.meters.append((label, graph, fill))
+            activity = tk.Label(row, bg=row["bg"], fg="#c8d7d9", width=12, anchor="e", font=("Segoe UI", 8))
+            activity.pack(side="right")
+            self.activity.append(activity)
+
+        buttons = tk.Frame(root, bg=INK, padx=9, pady=6)
+        buttons.pack(fill="x")
+        self.primary = ttk.Button(buttons, text="Start", width=6, style="Start.TButton",
+                                  state="disabled", command=lambda: command("toggle"))
+        self.primary.pack(side="left")
+        self.discard_check = False
+        self.discard = ttk.Button(buttons, text="Discard", width=9, state="disabled",
+                                  command=lambda: command("discard-check" if self.discard_check else "discard"))
+        self.discard.pack(side="left", padx=(5, 0))
+        self.settings_button = ttk.Button(buttons, text="Settings", width=8,
+                                          command=lambda: self.set_expanded(not self.expanded))
+        self.settings_button.pack(side="right", padx=(8, 0))
+
+        self.expanded = False
+        self.settings_frame = body = tk.Frame(root, bg=PAPER, padx=12, pady=7)
         selector = tk.Frame(body, bg=PAPER)
         selector.pack(fill="x")
         selector.columnconfigure(1, weight=1)
@@ -207,38 +239,13 @@ class Panel:
                                   command=lambda: command("refresh-sources"))
         self.refresh.pack(side="right", padx=(5, 0))
 
-        meters = tk.Frame(body, bg=WHITE, padx=9, pady=6, highlightthickness=1,
-                          highlightbackground="#dae1de")
-        meters.pack(fill="x", pady=(10, 6))
-        self.meters = []
-        self.activity = []
-        for title, color in (("Microphone", "#248774"), ("App audio", "#527bab")):
-            row = tk.Frame(meters, bg=WHITE)
-            row.pack(fill="x", pady=2)
-            label = tk.Label(row, text=title, bg=WHITE, fg=INK, width=13,
-                             anchor="w", font=("Segoe UI", 9))
-            label.pack(side="left")
-            graph = tk.Canvas(row, bg="#dce5e1", width=90, height=7, highlightthickness=0)
-            graph.pack(side="left", expand=True, fill="x")
-            fill = graph.create_rectangle(0, 0, 0, 7, fill=color, outline="")
-            self.meters.append((label, graph, fill))
-            activity = tk.Label(row, bg=WHITE, fg=MUTED, width=13, anchor="e", font=("Segoe UI", 9))
-            activity.pack(side="right")
-            self.activity.append(activity)
         self.detail = tk.Label(body, text="", bg=PAPER, fg=MUTED, wraplength="3.8i",
                                justify="left", anchor="w", font=("Segoe UI", 9))
         self.detail.pack(fill="x", pady=(0, 8))
 
-        buttons = tk.Frame(body, bg=PAPER)
-        buttons.pack(fill="x")
-        self.primary = ttk.Button(buttons, text="Start recording", style="Start.TButton",
-                                  command=lambda: command("toggle"))
-        self.primary.pack(side="left")
-        self.discard_check = False
-        self.discard = ttk.Button(buttons, text="Discard",
-                                  command=lambda: command("discard-check" if self.discard_check else "discard"))
-        self.discard.pack(side="left", padx=(8, 0))
-        self.more = ttk.Menubutton(buttons, text="More")
+        footer = tk.Frame(body, bg=PAPER)
+        footer.pack(fill="x")
+        self.more = ttk.Menubutton(footer, text="More")
         menu = tk.Menu(self.more, tearoff=False)
         for title, action in (("Open recordings", "recordings"), ("Open transcripts", "transcripts"),
                               ("Retry transcripts", "retry"), ("Reconnect recorder", "reconnect"),
@@ -248,9 +255,9 @@ class Panel:
         self.more.pack(side="right")
 
         self.keys = tk.BooleanVar(value=False)
-        self.toggle_keys = ttk.Checkbutton(body, text=f"Global shortcuts: {keynames[0]} start/save, {keynames[1]} discard",
+        self.toggle_keys = ttk.Checkbutton(footer, text=f"Global shortcuts: {keynames[0]} start/save, {keynames[1]} discard",
                                          variable=self.keys, command=lambda: command("shortcuts"))
-        self.toggle_keys.pack(anchor="w", pady=(10, 1))
+        self.toggle_keys.pack(side="left")
         self.notice = tk.Label(body, text="", bg=PAPER, fg=ACCENT, anchor="w", justify="left",
                                wraplength="3.8i", font=("Segoe UI", 9))
         self.notice.pack(fill="x")
@@ -271,7 +278,20 @@ class Panel:
         if event.widget is self.root and self.docked_at is not None and self.root.state() == "normal":
             self.place(self.docked_at)
 
+    def set_expanded(self, expanded):
+        if self.expanded == expanded:
+            return
+        self.expanded = expanded
+        if expanded:
+            self.settings_frame.pack(fill="both", expand=True)
+        else:
+            self.settings_frame.pack_forget()
+            self.settings_button.focus_set()
+        self.settings_button.configure(text="Done" if expanded else "Settings")
+
     def show(self, *, activate=True):
+        if activate or not self.checking:
+            self.set_expanded(False)
         self.docked_at = None
         self.root.update_idletasks()
         minimized = self.root.state() == "iconic"
@@ -338,10 +358,21 @@ class Panel:
                can_start, state["can_replay_check"], state.get("output_label"))
         if self.render_key != key:
             self.status.configure(text=title, fg=color)
+            if mode == "app":
+                app = next((item["label"] for item in state["apps"] if item["id"] == state["app_id"]),
+                           state["app_id"] or "Choose an app")
+                summary = f"Mic + {app}"
+            else:
+                summary = MODES.get(mode, "")
+            if state["warning"] or phase.startswith("error:"):
+                summary = detail.split(". ", 1)[0]
+            elif ready and not can_start:
+                summary = "Open Settings to choose sources"
+            self.source_summary.configure(text=summary, fg=AMBER if state["warning"] else "#c8d7d9")
             self.detail.configure(text=detail, fg="#965022" if state["warning"] else MUTED)
             saving = phase in ("recording", "save delayed")
             can_record = ready and can_start
-            self.primary.configure(text="Save recording" if saving and not self.checking else "Start recording",
+            self.primary.configure(text="Save" if saving and not self.checking else "Start",
                                    state="normal" if not self.checking and (can_record or saving) else "disabled")
             self.discard_check = self.checking or ready and state["can_replay_check"]
             can_discard = (phase in ("recording", "starting", "discard delayed", "save delayed")
@@ -376,9 +407,10 @@ class Panel:
         minutes, seconds = divmod(state["elapsed"], 60)
         self.clock.configure(text=f"{minutes:02d}:{seconds:02d}")
         for index, ((_, graph, fill), db, heard) in enumerate(zip(self.meters, state["levels"], state["last_heard"])):
-            fraction = 0 if db is None else min(1, max(0, (db + 60) / 60))
+            off = index == 1 and mode == "mic"
+            fraction = 0 if db is None or off else min(1, max(0, (db + 60) / 60))
             graph.coords(fill, 0, 0, round(graph.winfo_width() * fraction), 7)
-            if index == 1 and mode == "mic":
+            if off:
                 activity = "Off"
             elif phase != "recording":
                 activity = "—"
