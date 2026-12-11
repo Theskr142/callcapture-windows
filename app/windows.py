@@ -19,6 +19,8 @@ kernel.CreateMutexW.argtypes = (wintypes.LPVOID, wintypes.BOOL, wintypes.LPCWSTR
 kernel.CreateMutexW.restype = wintypes.HANDLE
 kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
 kernel.CloseHandle.restype = wintypes.BOOL
+kernel.GetShortPathNameW.argtypes = (wintypes.LPCWSTR, wintypes.LPWSTR, wintypes.DWORD)
+kernel.GetShortPathNameW.restype = wintypes.DWORD
 kernel.CreateFileW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
                                wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
 kernel.CreateFileW.restype = wintypes.HANDLE
@@ -92,13 +94,46 @@ def set_shortcut_identity(link):
         _write_properties(store, {"System.AppUserModel.ID": APP_ID})
 
 
+def _fits_window_property(text):
+    # The shell backs these window strings with Win32 atoms (255 UTF-16 code units).
+    return len(text.encode("utf-16-le")) <= 510
+
+
+def _short_shell_path(path):
+    short = ctypes.create_unicode_buffer(32768)
+    length = kernel.GetShortPathNameW(path, short, len(short))
+    return short.value if 0 < length < len(path) else path
+
+
+def _taskbar_command():
+    python = Path(sys.executable).with_name("pythonw.exe")
+    argv = [str(python), str(Path(sys.argv[0]).resolve()), *sys.argv[1:]]
+    command = subprocess.list2cmdline(argv)
+    if _fits_window_property(command):
+        return command
+    # Installed launchers commonly specify the default home explicitly. Keep custom data and other arguments.
+    if argv.count("--home") == 1 and not any(arg.startswith("--home=") for arg in argv):
+        index = argv.index("--home")
+        default_home = Path(os.environ["LOCALAPPDATA"]) / "CallCapture for Windows"
+        if index + 1 < len(argv) and Path(argv[index + 1]) == default_home:
+            del argv[index:index + 2]
+    command = subprocess.list2cmdline(argv)
+    if _fits_window_property(command):
+        return command
+    command = subprocess.list2cmdline([_short_shell_path(arg) if Path(arg).is_absolute() else arg for arg in argv])
+    # Never pin a truncated command that could select a different archive or installation.
+    return command if _fits_window_property(command) else None
+
+
 def set_taskbar_relaunch(hwnd, *, clear=False):
     """Supply the shell's name, artwork and launch command even without an installed shortcut."""
-    python = Path(sys.executable).with_name("pythonw.exe")
-    command = subprocess.list2cmdline([str(python), str(Path(sys.argv[0]).resolve()), *sys.argv[1:]])
-    fields = {"System.AppUserModel.RelaunchCommand": command,
+    icon_path = str(APP_ICON)
+    if not _fits_window_property(f"{icon_path},0"):
+        icon_path = _short_shell_path(icon_path)
+    icon_resource = f"{icon_path},0"
+    fields = {"System.AppUserModel.RelaunchCommand": _taskbar_command() if not clear else None,
               "System.AppUserModel.RelaunchDisplayNameResource": "CallCapture for Windows",
-              "System.AppUserModel.RelaunchIconResource": f"{APP_ICON},0",
+              "System.AppUserModel.RelaunchIconResource": icon_resource if _fits_window_property(icon_resource) else None,
               "System.AppUserModel.ID": APP_ID}
     with _shell_apartment():
         store = PropertyStore()

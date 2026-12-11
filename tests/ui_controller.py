@@ -15,7 +15,7 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "app")]
 from recorder import Recorder
-from runtime import Archive, current_status, write_json
+from runtime import Archive, current_status, send_action, write_json
 from soundcheck import check_result
 from windows import Hotkeys, Instance, kernel, user32
 
@@ -131,6 +131,25 @@ class ControllerTests(unittest.TestCase):
     def test_stale_panel_status(self):
         write_json(self.root / "ui-status.json", {"heartbeat": time.time() - 6, "phase": "idle"})
         self.assertIsNone(current_status(self.root))
+
+    def test_transient_response_read_retries_without_sending_command_twice(self):
+        folder = self.root / "requests" / "example-panel"
+        folder.mkdir(parents=True)
+        result = {"ok": True, "action": "quit"}
+        def queue_response(request, payload):
+            write_json(request, payload)
+            write_json(request.with_suffix(".result"), result)
+
+        with patch("runtime.current_status", return_value={"instance": folder.name}), \
+             patch("runtime.write_json", side_effect=queue_response) as send, \
+             patch("runtime.read_json", side_effect=[FileNotFoundError(), PermissionError(), result]) as read:
+            self.assertEqual(send_action(self.root, "quit"), result)
+        send.assert_called_once()
+        request, payload = send.call_args.args
+        self.assertEqual(payload["action"], "quit")
+        self.assertEqual(read.call_count, 3)
+        self.assertTrue(all(call.args == (request.with_suffix(".result"),) for call in read.call_args_list))
+        self.assertFalse(any(folder.iterdir()))
 
     def test_pending_start_cancels_only_after_obs_confirms(self):
         rec = Recorder(self.archive.home, self.archive.recordings, None, self.messages.append)

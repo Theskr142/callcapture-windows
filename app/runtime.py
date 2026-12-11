@@ -65,12 +65,15 @@ def send_action(home, action):
     write_json(request, {"action": action, "expires": time.time() + 5})
     try:
         while time.monotonic() < deadline:
-            if response.is_file():
+            try:
                 result = read_json(response)
-                if not result["ok"]:
-                    raise RuntimeError(result["message"])
-                return result
-            time.sleep(0.05)
+            except (FileNotFoundError, PermissionError):
+                # Windows can expose the name just before allowing a reader to open it.
+                time.sleep(0.05)
+                continue
+            if not result["ok"]:
+                raise RuntimeError(result["message"])
+            return result
         raise RuntimeError("The panel did not confirm the command. Check its status before retrying.")
     finally:
         request.unlink(missing_ok=True)
