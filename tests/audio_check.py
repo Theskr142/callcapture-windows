@@ -125,6 +125,24 @@ def seconds(value):
     return int(hh) * 3600 + int(mm) * 60 + float(ss)
 
 
+def verify_segment_times(segments, recorded):
+    # Whisper can put both phrases in one segment. Its timestamps describe
+    # the first and last speech in that segment, not each individual phrase.
+    seen = []
+    for start, end, words in segments:
+        names = [name for name in recorded if CUES[name][2].issubset(words)]
+        if not names:
+            continue
+        names.sort(key=lambda name: min(words.index(word) for word in CUES[name][2]))
+        first, last = recorded[names[0]][0], recorded[names[-1]][1]
+        if abs(start - first) > 1.5 or abs(end - last) > 1.5:
+            raise AssertionError(f'{names}: transcript {start:.2f}–{end:.2f}s, audio {first:.2f}–{last:.2f}s.')
+        seen.extend(names)
+        print(f'{names}: transcript {start:.2f}–{end:.2f}s')
+    if seen != sorted(recorded, key=lambda name: recorded[name][0]):
+        raise AssertionError(f'Unexpected transcript phrases or order: {seen}.')
+
+
 def verify(directory, source, transcript, mode):
     inputs = {name: directory / (name + '.wav') for name in CUES}
     legacy_call = not inputs['call'].exists() and (directory / 'firefox.wav').is_file()
@@ -139,7 +157,7 @@ def verify(directory, source, transcript, mode):
     refs = {name: samples_from_wav(path) for name, path in inputs.items()}
     pattern = re.compile(r'^\[(\d\d+:\d\d:\d\d\.\d{3}) to (\d\d+:\d\d:\d\d\.\d{3})\] (.+)$', re.M)
     text = transcript.read_text(encoding='utf-8')
-    segments = [(seconds(start), seconds(end), set(re.findall(r'[a-z]+', line.lower())))
+    segments = [(seconds(start), seconds(end), re.findall(r'[a-z]+', line.lower()))
                 for start, end, line in pattern.findall(text)]
     if not segments:
         raise AssertionError('No timestamped speech segments in the transcript.')
@@ -147,6 +165,7 @@ def verify(directory, source, transcript, mode):
         raise AssertionError('Transcript does not identify the selected calling application.')
     if mode == 'system' and 'computer audio' not in text.lower():
         raise AssertionError('Transcript does not identify computer audio.')
+    recorded = {}
     for name, actual, other in [('microphone', mic, call), ('call', call, mic)]:
         offset, _, words = CUES[name]
         if name == 'call' and legacy_call:
@@ -154,7 +173,7 @@ def verify(directory, source, transcript, mode):
         if name == 'call' and mode == 'mic':
             if max(abs(actual)) > 0.003:
                 raise AssertionError('Excluded call track contains audible audio.')
-            if any(words & segment_words for _, _, segment_words in segments):
+            if any(not words.isdisjoint(segment_words) for _, _, segment_words in segments):
                 raise AssertionError('Excluded call words appear in the transcript.')
             if match(mix, refs[name])[0] > 0.20:
                 raise AssertionError('Excluded call speech appears in the mix.')
@@ -167,11 +186,10 @@ def verify(directory, source, transcript, mode):
             raise AssertionError(f'{name}: track={score:.3f}, mix={mixed:.3f}, wrong track={leakage:.3f}')
         if abs(start - offset) > 1.75:
             raise AssertionError(f'{name}: event at {start:.2f}s, expected about {offset:.2f}s.')
-        candidates = [(a, b) for a, b, segment_words in segments if words <= segment_words]
-        if not any(abs(a - start) <= 1.5 and abs(b - end) <= 1.5 for a, b in candidates):
-            raise AssertionError(f'{name}: transcript words/times {candidates}, audio {start:.2f}–{end:.2f}s.')
+        recorded[name] = (start, end)
         print(f'{name}: track={score:.3f}, mix={mixed:.3f}, wrong track={leakage:.3f}, '
-              f'audio {start:.2f}–{end:.2f}s, transcript {candidates}')
+              f'audio {start:.2f}–{end:.2f}s')
+    verify_segment_times(segments, recorded)
 
 
 if __name__ == '__main__':
