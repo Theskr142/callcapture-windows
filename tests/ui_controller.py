@@ -164,7 +164,8 @@ class ControllerTests(unittest.TestCase):
                     self.assertFalse(recorder.warning)
                 self.assertEqual(recorder.heard_at, [None, None])
 
-    def test_idle_preview_ignores_stale_source_levels_and_releases_on_hide(self):
+    @patch("recorder.time.time_ns", return_value=12345)
+    def test_idle_preview_ignores_stale_source_levels_and_releases_on_hide(self, _clock):
         rec = Recorder(self.archive.home, self.archive.recordings, None, self.messages.append)
         rec.control.mkdir()
         rec.phase, rec.bound = "idle", True

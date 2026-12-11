@@ -3,6 +3,7 @@
 import logging
 import time
 from pathlib import Path
+from uuid import uuid4
 
 from capture import backend
 from runtime import atomic_text, read_json, write_json
@@ -156,7 +157,7 @@ class Recorder:
         if ready and visible and self.bound and not self.quitting:
             selection = (mode, self.microphone_id, self.app_id if mode == "app" else "")
         if selection != self.preview_selection:
-            self.preview_token = str(time.time_ns())
+            self.preview_token = str(uuid4().int)
             self.preview_selection = selection
             self.next_preview = 0
             if selection:
