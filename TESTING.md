@@ -8,14 +8,15 @@ Run the following in Windows PowerShell with 64-bit Python 3.12 installed. The s
 .\tests\windows-release.ps1 -Python (py -3.12 -c "import sys; print(sys.executable)")
 ```
 
-Allow at least 3 GB for the private runtime, model and recordings. To reuse the official, pinned OBS archive, pass its path with `-ObsArchive`. On a disposable account, add `-TestStartMenu` to exercise shortcut creation and removal. The recording tests use an invisible Windows desktop with its own OBS installation, settings, generated voices and archive. They leave the user's input desktop available.
+Allow at least 2 GiB for the private runtime, model and recordings. To reuse the official, pinned OBS archive, pass its path with `-ObsArchive`. On a disposable account, add `-TestStartMenu` to exercise shortcut creation and removal. The recording tests use an invisible Windows desktop with its own OBS installation, settings, generated voices and archive. They leave the user's input desktop available.
 
 ## Recording coverage
 
 | Check | What is verified |
 | --- | --- |
+| Installed size | Setup verifies the pinned OBS ZIP and extracts the recording components and license files. The package test reports installed bytes for OBS, the Python environment and the speech model and fails if OBS exceeds 200 MiB. |
 | Windows source discovery | A new GUI application appears in the real OBS source picker. Its executable can be selected and disappears when the application closes. No microphone is opened during discovery. |
-| Ready meters | Two generated voices speak at different times before recording starts. The verifier checks independent peaks, silence, source changes, missing sources, and the mic-only route. Hiding the idle panel releases the preview and reopening restores it. No recording, sound-check sample, or transcript is created. |
+| Idle audio | With the panel open, hidden and reopened, changing capture modes leaves the inputs off. The test also checks that sound checks and calls release the inputs when they finish. |
 | App and computer-audio modes | Generated speech on each input goes through OBS, recording and local transcription. The verifier compares the known waveforms against the mix, correct track and opposite track. It checks the MKV labels, selected mode or executable, recognized words and their timestamps. |
 | Microphone only | The microphone phrase appears on its own track and in the transcript. The call track is silent, and the other phrase is absent from the mix and transcript. |
 | Sound check | A ten-second sample stops automatically. The decoded playback WAV contains both generated phrases. Discarding during a check or after playback clears its temporary files. The test intercepts the final Windows speaker call. The call archive and transcription queue stay empty. |

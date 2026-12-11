@@ -75,6 +75,8 @@ in_job = api(k, "IsProcessInJob", w.BOOL, w.HANDLE, w.HANDLE, c.POINTER(w.BOOL))
 terminate_job = api(k, "TerminateJobObject", w.BOOL, w.HANDLE, w.UINT)
 terminate_process = api(k, "TerminateProcess", w.BOOL, w.HANDLE, w.UINT)
 close = api(k, "CloseHandle", w.BOOL, w.HANDLE)
+open_file = api(k, "CreateFileW", w.HANDLE, w.LPCWSTR, w.DWORD, w.DWORD,
+                c.c_void_p, w.DWORD, w.DWORD, w.HANDLE)
 resume = api(k, "ResumeThread", w.DWORD, w.HANDLE)
 wait = api(k, "WaitForSingleObject", w.DWORD, w.HANDLE, w.DWORD)
 open_process = api(k, "OpenProcess", w.HANDLE, w.DWORD, w.BOOL, w.DWORD)
@@ -358,6 +360,7 @@ class InstalledPanel:
             assert self.status()["phase"] == "recording"
         self.press(1)
         self.phase("idle")
+        expect_inputs_off(self)
         self.expect_panel(False)
         if mode == "app":
             self.fixture_health("ok")
@@ -403,8 +406,7 @@ def exercise_live_picker(app):
                     "Add-Type -TypeDefinition $env:CC_QA_SOURCE -ReferencedAssemblies System.Windows.Forms "
                     "-OutputAssembly $env:CC_QA_PROGRAM -OutputType WindowsApplication"],
                    env=env, check=True, creationflags=subprocess.CREATE_NO_WINDOW)
-    # A visible, idle panel meters its *selected* sources. Keep this discovery test
-    # off the host's real audio devices, including during its initial launch.
+    # This check only enumerates windows. Keep its selected microphone synthetic as well.
     (app.home / "preferences.json").write_text(json.dumps({
         "mode": "app", "microphone_id": "unavailable-qa-microphone", "app_id": "",
     }), encoding="utf-8")
@@ -440,34 +442,39 @@ def exercise_live_picker(app):
         close(pi.process)
 
 
-def expect_idle_levels(app, mode, expected):
-    """Observe independent speech, silence, or absent sources from the actual OBS preview."""
-    missing = set(expected)
-    def observed():
+def expect_inputs_off(app):
+    # Both fixtures must be available for an exclusive read. This checks the actual
+    # Windows file handles of the OBS audio inputs independently of the displayed bars.
+    def released():
         state = app.status()
-        if not state or state["mode"] != mode:
+        if (state.get("phase") != "idle" or state["levels"] != [None, None]
+                or state["last_heard"] != [None, None]):
             return False
-        assert state["phase"] == "idle" and state["elapsed"] == 0, state
-        assert not state["sound_check"] and not state["worker_pid"]
-        levels = tuple(None if db is None else db > -48 for db in state["levels"])
-        if levels in missing:
-            for audible, age in zip(levels, state["last_heard"]):
-                if audible:
-                    assert age is not None and age <= 1, (levels, state["last_heard"])
-            missing.remove(levels)
-        return not missing
-    until(observed, f"{mode} idle microphone/call patterns {expected}", 35)
+        control = app.home / "Control"
+        if any((control / name).exists() for name in ("obs.levels", "obs.preview", "obs.preview-levels")):
+            return False
+        for name in ("microphone.wav", "call.wav"):
+            path = app.scratch / "media" / name
+            handle = open_file(str(path), 0x80000000, 0, None, 3, 0, None)
+            if handle == c.c_void_p(-1).value:
+                error = c.get_last_error()
+                if error == 32:  # ERROR_SHARING_VIOLATION while OBS releases the source.
+                    return False
+                raise c.WinError(error)
+            checked(close(handle))
+        return True
+    until(released, "idle recorder to release both audio inputs and clear its meters")
 
 
-def exercise_idle_meters(app, data):
-    # The two looping files speak at different times. Both bars rising together
-    # (for example from a copy of the mixed signal) cannot satisfy these patterns.
-    expect_idle_levels(app, "app", [(True, False), (False, True), (False, False)])
+def exercise_idle_sources(app, data):
+    expect_inputs_off(app)
     app.fixture_health("app-missing")
     until(lambda: app.status().get("can_start") is False, "selected app disconnected")
-    expect_idle_levels(app, "app", [(True, None)])
+    expect_inputs_off(app)
     app.fixture_health("mic-missing")
-    expect_idle_levels(app, "app", [(None, True)])
+    until(lambda: app.status().get("microphones") == [],
+          "disconnected microphone to leave the idle picker")
+    expect_inputs_off(app)
     assert app.status()["microphone_id"] == "fixture-mic"
     try:
         app.action("start")
@@ -477,21 +484,21 @@ def exercise_idle_meters(app, data):
         raise AssertionError("Missing microphone silently fell back to another input.")
     app.fixture_health("ok")
     until(lambda: app.status().get("can_start"), "restored synthetic microphone")
-    app.action("mode-system")
-    expect_idle_levels(app, "system", [(True, False), (False, True)])
-    app.action("mode-mic")
-    expect_idle_levels(app, "mic", [(True, None), (False, None)])
+    for mode in ("system", "mic"):
+        app.action("mode-" + mode)
+        until(lambda: app.status().get("mode") == mode, "idle source selection")
+        expect_inputs_off(app)
     app.hide_to_tray()
-    until(lambda: app.status().get("levels") == [None, None]
-          and not (app.home / "Control/obs.preview-levels").exists(), "hidden panel releases preview")
+    expect_inputs_off(app)
     app.action("show")
-    expect_idle_levels(app, "mic", [(True, None)])
+    app.expect_panel(True)
+    expect_inputs_off(app)
     app.action("mode-app")
     until(lambda: app.status().get("mode") == "app" and app.status().get("can_start"), "ready for an app call")
     assert not (app.home / "active.json").exists()
-    assert not any(path.is_file() for path in data.rglob("*")), "Idle meters created archive files."
+    assert not any(path.is_file() for path in data.rglob("*")), "Idle source selection created archive files."
     assert not any(path.is_file() for path in (app.home / "SoundCheck").glob("*"))
-    print("PASS live idle levels on all three routes; missing sources independent; hiding releases inputs; no files",
+    print("PASS idle inputs stay closed in all three modes, with the recorder visible or hidden; no files",
           flush=True)
 
 
@@ -501,6 +508,7 @@ def assert_check_cleared(app, data):
         return (state.get("phase") == "idle" and not state["sound_check"] and not state["can_replay_check"]
                 and not any((app.home / "SoundCheck").glob("*")))
     until(cleared, "sound-check sample, playback and receipts to be discarded")
+    expect_inputs_off(app)
     assert not any(path.is_file() for path in data.rglob("*"))
 
 
@@ -538,6 +546,7 @@ def exercise_sound_check(app, media, data):
     until(lambda: app.status().get("can_replay_check") and not app.status().get("sound_check"),
           "sound check to stop automatically and become playable", 30)
     app.expect_panel(True)
+    expect_inputs_off(app)
     assert "Both sources heard." in app.status().get("last_notice", "")
     assert not any(path.is_file() for path in data.rglob("*")), "Sound check modified the call archive."
     checks = list((app.home / "SoundCheck").glob("Check-*.mkv"))
@@ -596,7 +605,7 @@ def exercise(home, scratch, hotkeys=("F5", "F4")):
         app.action("select-mic:fixture-mic")
         until(lambda: app.status().get("app_id") == "synthetic-call.exe"
               and app.status().get("microphone_id") == "fixture-mic", "selected synthetic sources")
-        exercise_idle_meters(app, data)
+        exercise_idle_sources(app, data)
         exercise_sound_check(app, media, data)
         sources = []
         for mode in ("app", "system", "mic"):
@@ -623,6 +632,7 @@ def exercise(home, scratch, hotkeys=("F5", "F4")):
                           "new recording before discard")
         app.press(2)
         app.phase("idle")
+        expect_inputs_off(app)
         until(lambda: not discarded.exists() and not discarded.with_suffix(".mkv.discard").exists(),
               "removal of discarded media")
         app.expect_panel(False)

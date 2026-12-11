@@ -2,14 +2,16 @@
 
 Choose a microphone and a running call app, record both sides on separate tracks, and save a timestamped English transcript on your PC. A ten-second sound check lets you hear your choices before recording. You can also capture computer playback or use the microphone alone.
 
-[Download CallCapture 0.2.0 for Windows x64](https://github.com/Theskr142/callcapture-windows/releases/download/v0.2.0/CallCapture-for-Windows-0.2.0-x64.zip) · [SHA-256 checksum](https://github.com/Theskr142/callcapture-windows/releases/download/v0.2.0/CallCapture-for-Windows-0.2.0-x64.zip.sha256)
+[Download CallCapture 0.3.0 for Windows x64](https://github.com/Theskr142/callcapture-windows/releases/download/v0.3.0/CallCapture-for-Windows-0.3.0-x64.zip) · [SHA-256 checksum](https://github.com/Theskr142/callcapture-windows/releases/download/v0.3.0/CallCapture-for-Windows-0.3.0-x64.zip.sha256)
 
 ## Install
 
-1. Use **Windows 11 x64** or **Windows 10 x64 22H2**, a Direct3D 11-capable graphics adapter, a working Windows audio input and at least 3 GB of free space for setup. Leave additional space for calls. Install **64-bit Python 3.12** with Tcl/Tk, pip and the Windows launcher. Keep that Python installation available. If setup reports a missing Visual C++ runtime, install the Microsoft x64 redistributable. [Python for Windows](https://www.python.org/downloads/windows/) · [Microsoft Visual C++ x64 runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe)
-2. Download the Windows x64 ZIP and its matching SHA-256 file above. In PowerShell, run `Get-FileHash .\CallCapture-for-Windows-0.2.0-x64.zip` and compare its hash with the checksum file. Use **Extract All**.
+1. Use **Windows 11 x64** or **Windows 10 x64 22H2**, a Direct3D 11-capable graphics adapter, a working Windows audio input and at least 2 GiB of free space for setup. Leave additional space for calls. Install **64-bit Python 3.12** with Tcl/Tk, pip and the Windows launcher. Keep that Python installation available. If setup reports a missing Visual C++ runtime, install the Microsoft x64 redistributable. [Python for Windows](https://www.python.org/downloads/windows/) · [Microsoft Visual C++ x64 runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe)
+2. Download the Windows x64 ZIP and its matching SHA-256 file above. In PowerShell, run `Get-FileHash .\CallCapture-for-Windows-0.3.0-x64.zip` and compare its hash with the checksum file. Use **Extract All**.
 3. Open the extracted folder and double-click **Setup.cmd**. Choose whether you want a Start menu shortcut, then select **Download and install**. Setup fetches a dedicated portable OBS Studio, hash-checked Python packages and an English speech model. The per-user install goes in `%LOCALAPPDATA%\CallCapture for Windows`. The release is unsigned.
-4. Select **Open CallCapture**. For later sessions use the Start menu shortcut or **Start CallCapture.cmd** in the installed folder. The compact recorder opens in the bottom-right corner of your primary display. Both volume meters, the timer, and the recording controls are visible. **Settings** opens the source pickers, sound check, and shortcuts. **Done** returns to the small panel. Starting a call brings the compact recorder back to the corner. Closing the panel hides it in the tray.
+4. Select **Open CallCapture**. For later sessions use the Start menu shortcut or **Start CallCapture.cmd** in the installed folder. The compact recorder opens in the bottom-right corner of your primary display. The panel shows the timer, recording controls and two volume meters. The meters light up during a recording or sound check. **Settings** opens the source pickers, sound check, and shortcuts. **Done** returns to the small panel. Starting a call brings the compact recorder back to the corner. Closing the panel hides it in the tray.
+
+The dedicated OBS recorder takes about 115 MiB. Setup skips its embedded web browser and developer debugging files, saving about 434 MiB compared with version 0.2.0. Windows can still capture audio from your selected browser or call app. Allow about 0.9 GiB for the installed app, including its Python packages and offline speech model. Saved calls and transcripts use additional space.
 
 If Windows shuts down during setup and the next attempt reports an existing destination, inspect the installation folder, move the incomplete folder aside and run setup again. Setup always uses a new destination.
 
@@ -19,11 +21,11 @@ To upgrade a standard installation, finish the active call and let transcription
 
 Get permission from everyone before recording a call or sound check. Allow microphone access for desktop apps in Windows. Open **Settings** to choose your calling app and headset, USB mic or built-in microphone, or leave **Windows default microphone** selected. The recorder uses the selected input throughout that recording.
 
-While the panel is open and ready, speak into the microphone or play audio through the selected call source. The corresponding volume bar moves before you press **Start**. This preview uses the selected inputs and saves no audio. Minimizing or hiding the idle panel releases the preview inputs. Reopening it resumes the meters. During a recording, audio capture continues when you hide the panel.
+When the recorder says **Ready**, the microphone and call audio are off, even with the panel or Settings open. Press **F5** to start a call, or choose **Sound check (10 s)** in Settings to see both volume meters and hear a test sample. The recorder opens the selected inputs for preflight and capture, then releases them when the call or check ends. Hiding the panel during a call keeps that recording running.
 
 | Recording mode | What goes on the call-audio track |
 | --- | --- |
-| **Microphone + one app** | Open the calling app, choose **Refresh sources**, then select it from the list. Other audible tabs in the same browser may be included. Windows matches the executable name. Two apps using the same executable name share a choice and either may be captured. Check the app meter and play a sound check. |
+| **Microphone + one app** | Open the calling app, choose **Refresh sources**, then select it from the list. Other audible tabs in the same browser may be included. Windows matches the executable name. Two apps using the same executable name share a choice and either may be captured. Run a sound check to verify the app meter and listen to the result. |
 | **Microphone + computer audio** | The panel shows the Windows default playback device. Make sure the call plays on that device. The recorder keeps that output for the call, including notifications and other apps playing through it. |
 | **Microphone only** | Records speech reaching the selected microphone. For a speakerphone or an in-person conversation, position the microphone so it can hear everyone. The call-audio track stays silent. |
 
@@ -38,7 +40,7 @@ Use **Sound check (10 s)** to record a short sample with the same routing as you
 
 The panel distinguishes a quiet source from a microphone, playback device or selected app that disappears. If a source disconnects during a call, check its warning. The recording continues with the available audio. You can reconnect the source or save the partial call and choose a different one. Verify the meters when audio resumes. App capture availability depends on what Windows and OBS can capture. Check the actual app and audio route before an important call.
 
-The tray icon stays available after a shortcut save or discard. Open it to see the idle meters again. The on-screen buttons keep the panel open. If saving or discarding needs attention, the panel stays visible.
+The tray icon stays available after a shortcut save or discard. Open it to change settings or run a sound check. The on-screen buttons keep the panel open. If saving or discarding needs attention, the panel stays visible.
 
 ## Recordings and transcripts
 

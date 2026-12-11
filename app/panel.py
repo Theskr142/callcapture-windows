@@ -438,16 +438,12 @@ class Panel:
         minutes, seconds = divmod(state["elapsed"], 60)
         self.clock.configure(text=f"{minutes:02d}:{seconds:02d}")
         for index, ((_, graph, fill), db, heard) in enumerate(zip(self.meters, state["levels"], state["last_heard"])):
-            off = index == 1 and mode == "mic"
-            fraction = 0 if db is None or off else min(1, max(0, (db + 60) / 60))
+            off = ready or (index == 1 and mode == "mic")
+            fraction = 0 if db is None or off or phase != "recording" else min(1, max(0, (db + 60) / 60))
             graph.coords(fill, 0, 0, round(graph.winfo_width() * fraction), 7)
             if off:
                 activity = "Off"
-            elif ready and db is None:
-                activity = "Waiting"
-            elif ready and heard is None:
-                activity = "Quiet"
-            elif not ready and phase != "recording":
+            elif phase != "recording":
                 activity = "—"
             elif heard is None:
                 activity = "Not heard yet"

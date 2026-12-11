@@ -164,28 +164,21 @@ class ControllerTests(unittest.TestCase):
                     self.assertFalse(recorder.warning)
                 self.assertEqual(recorder.heard_at, [None, None])
 
-    @patch("recorder.time.time_ns", return_value=12345)
-    def test_idle_preview_ignores_stale_source_levels_and_releases_on_hide(self, _clock):
+    def test_idle_clears_levels_and_ignores_stale_meter_files(self):
         rec = Recorder(self.archive.home, self.archive.recordings, None, self.messages.append)
         rec.control.mkdir()
-        rec.phase, rec.bound = "idle", True
-        rec.preview("app", True)
-        first = rec.preview_token
-        levels = rec.control / "obs.preview-levels"
-        levels.write_text(f"{first} -1000 -2100\n")
-        rec.preview("app", True)
-        self.assertEqual(rec.levels, (-10, -21))
-        rec.microphone_id = "next-device"
-        rec.preview("mic", True)
-        self.assertNotEqual(rec.preview_token, first)
-        self.assertEqual(rec.levels, (None, None))
-        self.assertEqual(rec.heard_at, [None, None])
-        levels.write_text(f"{rec.preview_token} -300 -500\n")
-        rec.preview("mic", True)
-        self.assertEqual(rec.levels, (-3, None))
-        rec.preview("mic", False)
-        self.assertEqual((rec.control / "obs.preview").read_text().splitlines()[2], "off")
-        self.assertEqual(rec.levels, (None, None))
+        rec.bound = True
+        # Simulate the last press of Save and an old installed preview mailbox.
+        rec.phase = "recording"
+        rec.read_peaks("-1000", "-2100", time.monotonic())
+        (rec.control / "obs.status").write_text("idle\n")
+        (rec.control / "obs.preview-levels").write_text("123 -300 -500\n")
+        (rec.control / "obs.levels").write_text("-600 -750 app\n")
+        for mode in ("app", "mic", "system"):
+            rec.tick(mode)
+            self.assertEqual(rec.levels, (None, None))
+            self.assertEqual(rec.heard_at, [None, None])
+        self.assertFalse((rec.control / "obs.preview").exists())
         self.assertFalse((rec.control / "obs.command").exists())
         self.assertFalse(rec.active_path.exists())
 

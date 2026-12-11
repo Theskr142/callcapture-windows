@@ -11,6 +11,8 @@ import shutil
 import subprocess
 import tempfile
 import unittest
+from unittest.mock import patch
+import zipfile
 
 
 SOURCE = Path(__file__).resolve().parents[1] / 'setup_callcapture.py'
@@ -54,6 +56,26 @@ class SetupGuards(unittest.TestCase):
         with self.assertRaises(ValueError):
             setup.install(self.home, False, None)
         self.assertEqual(keep.read_text(), 'keep')
+
+    def test_install_extracts_capture_plugins_and_licenses_from_verified_obs(self):
+        source = self.root / 'obs.zip'
+        required = ('bin/64bit/obs64.exe', 'core/win-wasapi/win-wasapi.dll',
+                    'data/obs-studio/license/gplv2.txt', 'core/obs-browser/NOTICE.txt')
+        unused = ('bin/64bit/obs64.pdb', 'core/obs-browser/libcef.dll',
+                  'core/obs-browser/locales/en-US.pak')
+        with zipfile.ZipFile(source, 'w') as archive:
+            for name in required + unused:
+                archive.writestr(name, b'fixture')
+        destination = self.home / 'obs'
+        with self.assertRaisesRegex(ValueError, 'SHA-256'):
+            with setup.verified_obs_archive(source) as archive:
+                setup.extract_obs(archive, destination)
+        self.assertFalse(destination.exists())
+        with patch.object(setup, 'OBS_SHA', setup.digest(source)):
+            with setup.verified_obs_archive(source) as archive:
+                setup.extract_obs(archive, destination)
+        self.assertEqual({path.relative_to(destination).as_posix()
+                          for path in destination.rglob('*') if path.is_file()}, set(required))
 
     def test_missing_marker_and_damaged_package_are_rejected(self):
         self.package()

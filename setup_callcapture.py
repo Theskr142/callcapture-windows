@@ -31,6 +31,34 @@ def digest(path):
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
+@contextmanager
+def verified_obs_archive(source=None):
+    with tempfile.TemporaryDirectory(prefix="CallCapture-setup-") as scratch:
+        if source is None:
+            source = Path(scratch) / "obs.zip"
+            with urlopen(OBS_URL, timeout=120) as response, source.open("wb") as output:
+                shutil.copyfileobj(response, output, length=1024 * 1024)
+        with Path(source).open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != OBS_SHA:
+                raise ValueError("OBS archive SHA-256 verification failed.")
+            stream.seek(0)
+            with zipfile.ZipFile(stream) as archive:
+                yield archive
+
+
+def unused_obs_member(name):
+    # Windows application audio uses win-wasapi. OBS Browser renders web pages.
+    name = name.lower()
+    if name.startswith("core/obs-browser/"):
+        return not any(word in name for word in ("license", "notice", "copying", "copyright", "credits"))
+    return name.endswith(".pdb")
+
+
+def extract_obs(archive, destination):
+    archive.extractall(destination, members=(member for member in archive.infolist()
+                                             if not unused_obs_member(member.filename)))
+
+
 def checked_file(root, name):
     relative = Path(name)
     if (not name or relative.drive or relative.root or ":" in name or ".." in relative.parts
@@ -121,8 +149,8 @@ def install(home, add_shortcut, obs_archive, progress=print):
         raise ValueError("Choose a new per-user install location.")
     if home.exists():
         raise ValueError(f"The destination already exists. Choose a new folder or uninstall the existing copy.\n{home}")
-    if shutil.disk_usage(next(p for p in home.parents if p.is_dir())).free < 3 * 1024**3:
-        raise ValueError("Setup needs at least 3 GB of free space, plus room for recordings.")
+    if shutil.disk_usage(next(p for p in home.parents if p.is_dir())).free < 2 * 1024**3:
+        raise ValueError("Setup needs at least 2 GiB of free space, plus room for recordings.")
     home.mkdir(parents=True, exist_ok=False)
     made_shortcut = False
     try:
@@ -133,16 +161,8 @@ def install(home, add_shortcut, obs_archive, progress=print):
         progress("Installing a dedicated copy of OBS Studio 33.0.1…")
         obs = home / "obs"
         obs.mkdir()
-        with tempfile.TemporaryDirectory(prefix="CallCapture-setup-") as scratch:
-            archive = obs_archive
-            if archive is None:
-                archive = Path(scratch) / "obs.zip"
-                with urlopen(OBS_URL, timeout=120) as src, archive.open("wb") as dst:
-                    shutil.copyfileobj(src, dst, length=1024 * 1024)
-            if digest(archive) != OBS_SHA:
-                raise ValueError("OBS archive SHA-256 verification failed.")
-            with zipfile.ZipFile(archive) as z:
-                z.extractall(obs)
+        with verified_obs_archive(obs_archive) as archive:
+            extract_obs(archive, obs)
         if not (obs / "bin/64bit/obs64.exe").is_file():
             raise RuntimeError("The official OBS program is missing.")
         (obs / ".callcapture-owned").write_text("CallCapture portable OBS v1\n", encoding="utf-8")
@@ -151,7 +171,7 @@ def install(home, add_shortcut, obs_archive, progress=print):
         subprocess.run([sys.executable, "-I", "-m", "venv", str(home / "venv")], **run)
         python = home / "venv/Scripts/python.exe"
         subprocess.run([str(python), "-I", "-m", "pip", "--isolated", "--disable-pip-version-check",
-                        "install", "--index-url", "https://pypi.org/simple", "--only-binary=:all:",
+                        "install", "--no-cache-dir", "--index-url", "https://pypi.org/simple", "--only-binary=:all:",
                         "--require-hashes", "-r", str(home / "requirements-win-x64.txt")], **run)
         progress("Installing the verified English speech model for offline transcription…")
         subprocess.run([str(python), "-I", str(home / "app/install_model.py"),
@@ -197,13 +217,7 @@ def remove(home):
         return remove_files(home)
 
 
-def remove_files(home):
-    marker = home / MARKER
-    if not marker.is_file():
-        raise ValueError("This folder does not contain a completed CallCapture installation.")
-    state = json.loads(marker.read_text("utf-8"))
-    if (state.get("product"), state.get("schema"), state.get("home")) != ("CallCapture for Windows", 1, str(home)):
-        raise ValueError("The installation marker does not match this folder.")
+def require_obs_closed(home):
     # An orphaned private OBS can still own these files. Check before altering anything.
     probe = (
         "$ErrorActionPreference='Stop'\n"
@@ -220,9 +234,19 @@ def remove_files(home):
                            env=dict(os.environ, CC_OBS_EXE=str(home / "obs/bin/64bit/obs64.exe")),
                            creationflags=subprocess.CREATE_NO_WINDOW)
     if check.returncode == 3:
-        raise RuntimeError("Close this installation's OBS from its tray menu, then retry removal.")
+        raise RuntimeError("Close this installation's OBS from its tray menu, then retry.")
     if check.returncode:
-        raise RuntimeError("Could not check whether this installation's OBS is running. Retry removal.")
+        raise RuntimeError("Could not check whether this installation's OBS is running.")
+
+
+def remove_files(home):
+    marker = home / MARKER
+    if not marker.is_file():
+        raise ValueError("This folder does not contain a completed CallCapture installation.")
+    state = json.loads(marker.read_text("utf-8"))
+    if (state.get("product"), state.get("schema"), state.get("home")) != ("CallCapture for Windows", 1, str(home)):
+        raise ValueError("The installation marker does not match this folder.")
+    require_obs_closed(home)
     package_files = json.loads((home / "package-files.json").read_text("utf-8"))
     owned_files = [checked_file(home, name) for name in package_files]
     for name in ("obs", "venv", "model", "Control", "SoundCheck", "requests", "logs", "app", "capture"):
@@ -301,7 +325,7 @@ def gui(home, removing):
     body.pack()
     ttk.Label(body, text="Set up CallCapture for Windows", font=("Segoe UI", 17, "bold")).pack(anchor="w")
     ttk.Label(body, text="Record with permission. Get a timestamped transcript on this PC.", padding=(0,5,0,15)).pack(anchor="w")
-    ttk.Label(body, text=f"Install for this user in\n{home}\n\nSetup downloads OBS Studio, Python packages and an English speech model.\nAllow at least 3 GB free. Recording and transcription work offline afterward.", justify="left").pack(anchor="w")
+    ttk.Label(body, text=f"Install for this user in\n{home}\n\nSetup downloads OBS Studio, Python packages and an English speech model.\nAllow at least 2 GiB free for setup. Recording and transcription work offline afterward.", justify="left").pack(anchor="w")
     integrated = tk.BooleanVar(value=True)
     checkbox = ttk.Checkbutton(body, text="Add a Start menu shortcut", variable=integrated)
     checkbox.pack(anchor="w", pady=12)

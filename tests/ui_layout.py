@@ -127,18 +127,15 @@ def main():
             assert events == ["select-app:example.exe", "select-mic:usb-mic-2", "mode-system",
                               "refresh-sources", "sound-check", "play-check"], events
 
-            # The live bars and last-heard labels also respond between calls.
-            state.update(phase="idle", mode="app", sound_check=False, elapsed=0, can_replay_check=False)
+            # A ready panel shows both meters off, even if a final reading was cached.
+            state.update(phase="idle", mode="app", sound_check=False, elapsed=0, can_replay_check=False,
+                         levels=(-9, -3), last_heard=(0, 0))
             panel.set_expanded(False)
-            for levels, heard, labels in (((-9, -90), (0, None), ("Heard now", "Quiet")),
-                                          ((None, -3), (1, 0), ("Waiting", "Heard now"))):
-                state.update(levels=levels, last_heard=heard)
-                panel.update(state)
-                window.update()
-                assert tuple(label["text"] for label in panel.activity) == labels
-                assert panel.clock["text"] == "00:00" and panel.status["text"] == "Ready to record"
-                for (_, graph, fill), db in zip(panel.meters, levels):
-                    assert (graph.coords(fill)[2] > 0) == (db is not None and db > -60)
+            panel.update(state)
+            window.update()
+            assert tuple(label["text"] for label in panel.activity) == ("Off", "Off")
+            assert panel.clock["text"] == "00:00" and panel.status["text"] == "Ready to record"
+            assert all(graph.coords(fill)[2] == 0 for _, graph, fill in panel.meters)
             assert not panel.compact_discard_check.winfo_ismapped()
 
             # Start, stop, and review a check in each view. The discard control keeps its

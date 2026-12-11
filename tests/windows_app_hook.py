@@ -16,7 +16,6 @@ import sys
 import tempfile
 import time
 import uuid
-import zipfile
 
 from browser_picker import launched
 from capture_smoke import tone
@@ -24,7 +23,7 @@ from package_e2e import checked, close_desktop, create_desktop, until, wait
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from capture import backend
-from setup_callcapture import OBS_SHA, digest
+from setup_callcapture import extract_obs, verified_obs_archive
 
 
 # Instrument the isolated OBS scripting module before loading the shipped
@@ -97,14 +96,12 @@ class Window {
 
 
 def exercise(archive):
-    if digest(archive) != OBS_SHA:
-        raise ValueError("The archive must match the pinned official OBS ZIP.")
     with tempfile.TemporaryDirectory(prefix="CallCapture-hook-") as folder:
         root = Path(folder).resolve()
         selected, decoy = test_programs(root)
         obs_root, recordings, control = root / "obs", root / "Recordings", root / "Control"
-        with zipfile.ZipFile(archive) as bundle:
-            bundle.extractall(obs_root)
+        with verified_obs_archive(archive) as bundle:
+            extract_obs(bundle, obs_root)
         (obs_root / ".callcapture-owned").write_text("CallCapture portable OBS v1")
         backend.prepare(obs_root, root, recordings)
         tone(root / "mic.wav", 621)

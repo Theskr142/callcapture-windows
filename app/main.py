@@ -387,7 +387,6 @@ class Controller:
             if not self.recorder.quitting and not self.done:
                 self.archive.tick(self.recorder.phase in ("idle", "offline") or self.recorder.phase.startswith("error:"))
             self.settle_shortcut()
-            rec.preview(self.mode, self.window.state() in ("normal", "zoomed"))
             state = self.state()
             title, _ = self.panel.update(state)
             if self.tray:

@@ -13,7 +13,6 @@ import sys
 import tempfile
 import time
 import uuid
-import zipfile
 
 from package_e2e import (ExtendedLimit, JobAccounting, ProcessInfo, Startup, assign, checked, close,
                          close_desktop, create_desktop, create_job, create_process, query_job, resume,
@@ -21,7 +20,7 @@ from package_e2e import (ExtendedLimit, JobAccounting, ProcessInfo, Startup, ass
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from capture import backend
-from setup_callcapture import digest, OBS_SHA
+from setup_callcapture import extract_obs, verified_obs_archive
 
 
 @contextmanager
@@ -104,12 +103,10 @@ def browser_args(program, profile):
 
 
 def exercise(archive, browsers):
-    if digest(archive) != OBS_SHA:
-        raise ValueError("The supplied archive does not match the pinned official OBS release.")
     with workspace() as root:
         obs_root, recordings, control = root / "obs", root / "Recordings", root / "Control"
-        with zipfile.ZipFile(archive) as z:
-            z.extractall(obs_root)
+        with verified_obs_archive(archive) as bundle:
+            extract_obs(bundle, obs_root)
         (obs_root / ".callcapture-owned").write_text("CallCapture portable OBS v1", encoding="utf-8")
         backend.prepare(obs_root, root, recordings)
         name = "CallCaptureBrowsers" + uuid.uuid4().hex
