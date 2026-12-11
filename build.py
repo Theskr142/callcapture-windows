@@ -7,7 +7,7 @@ import zipfile
 
 
 ROOT = Path(__file__).resolve().parent
-VERSION = "0.3.1"
+VERSION = "0.3.2"
 PACKAGE = f"CallCapture-for-Windows-{VERSION}-x64"
 FILES = (
     "Setup.cmd", "Start CallCapture.cmd", "Uninstall.cmd", "setup_callcapture.py",

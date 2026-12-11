@@ -2,12 +2,12 @@
 
 Choose a microphone and a running call app, record both sides on separate tracks, and save a timestamped English transcript on your PC. A ten-second sound check lets you hear your choices before recording. You can also capture computer playback or use the microphone alone.
 
-[Download CallCapture 0.3.1 for Windows x64](https://github.com/Theskr142/callcapture-windows/releases/download/v0.3.1/CallCapture-for-Windows-0.3.1-x64.zip) · [SHA-256 checksum](https://github.com/Theskr142/callcapture-windows/releases/download/v0.3.1/CallCapture-for-Windows-0.3.1-x64.zip.sha256)
+[Download CallCapture 0.3.2 for Windows x64](https://github.com/Theskr142/callcapture-windows/releases/download/v0.3.2/CallCapture-for-Windows-0.3.2-x64.zip) · [SHA-256 checksum](https://github.com/Theskr142/callcapture-windows/releases/download/v0.3.2/CallCapture-for-Windows-0.3.2-x64.zip.sha256)
 
 ## Install
 
 1. Use **Windows 11 x64** or **Windows 10 x64 22H2**, a Direct3D 11-capable graphics adapter, a working Windows audio input and at least 2 GiB of free space for setup. Leave additional space for calls. Install **64-bit Python 3.12** with Tcl/Tk, pip and the Windows launcher. Keep that Python installation available. If setup reports a missing Visual C++ runtime, install the Microsoft x64 redistributable. [Python for Windows](https://www.python.org/downloads/windows/) · [Microsoft Visual C++ x64 runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe)
-2. Download the Windows x64 ZIP and its matching SHA-256 file above. In PowerShell, run `Get-FileHash .\CallCapture-for-Windows-0.3.1-x64.zip` and compare its hash with the checksum file. Use **Extract All**.
+2. Download the Windows x64 ZIP and its matching SHA-256 file above. In PowerShell, run `Get-FileHash .\CallCapture-for-Windows-0.3.2-x64.zip` and compare its hash with the checksum file. Use **Extract All**.
 3. Open the extracted folder and double-click **Setup.cmd**. Choose whether you want a Start menu shortcut, then select **Download and install**. Setup fetches a dedicated portable OBS Studio, hash-checked Python packages and an English speech model. The per-user install goes in `%LOCALAPPDATA%\CallCapture for Windows`. The release is unsigned.
 4. Select **Open CallCapture**. For later sessions use the Start menu shortcut or **Start CallCapture.cmd** in the installed folder. The compact recorder opens in the bottom-right corner of your primary display. The panel shows the timer, recording controls and two volume meters. The meters light up during a recording or sound check. **Settings** opens the source pickers, sound check, and shortcuts. **Done** returns to the small panel. Starting a call brings the compact recorder back to the corner. Closing the panel hides it in the tray.
 

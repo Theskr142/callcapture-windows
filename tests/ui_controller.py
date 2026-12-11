@@ -52,6 +52,55 @@ class ControllerTests(unittest.TestCase):
             self.archive.tick(True)
             start.assert_called_once_with(self.file, self.archive.transcripts / self.day.name / "Example.txt", "mic")
 
+    def test_archive_validates_pending_receipts_and_recovers_missing_transcripts(self):
+        first_day = self.archive.transcripts / self.day.name
+        first_day.mkdir()
+        for name in ("Example", "Morning call", "Afternoon call"):
+            source = self.day / (name + ".mkv")
+            source.touch()
+            source.with_suffix(".mkv.ready").write_text("OBS stopped\nmic-only\n", encoding="utf-8")
+            (first_day / (name + ".txt")).touch()
+
+        # A call on another date can legitimately have the same filename.
+        next_day = self.archive.recordings / "2020-01-02"
+        next_day.mkdir()
+        pending = next_day / self.file.name
+        pending.touch()
+        marker = pending.with_suffix(".mkv.ready")
+        marker.write_text("OBS stopped\nsystem\n", encoding="utf-8")
+        target = self.archive.transcripts / next_day.name / "Example.txt"
+        with patch.object(self.archive, "paths", wraps=self.archive.paths) as validate, \
+             patch.object(self.archive, "start_worker") as start:
+            self.archive.tick(True)
+            validate.assert_called_once_with(marker)
+            start.assert_called_once_with(pending, target, "system")
+
+            # A completed transcript may later be removed while the app is open.
+            target.parent.mkdir()
+            target.touch()
+            missing = first_day / "Example.txt"
+            missing.unlink()
+            validate.reset_mock()
+            start.reset_mock()
+            self.archive.next_scan = 0
+            self.archive.tick(True)
+            validate.assert_called_once_with(self.ready)
+            start.assert_called_once_with(self.file, missing, "mic")
+
+    def test_archive_rejects_pending_transcript_in_redirected_day(self):
+        from _winapi import CreateJunction
+
+        self.ready.write_text("OBS stopped\nmic-only\n", encoding="utf-8")
+        outside = self.root / "outside archive"
+        outside.mkdir()
+        day = self.archive.transcripts / self.day.name
+        CreateJunction(str(outside), str(day))
+        with patch.object(self.archive, "start_worker") as start, self.assertLogs("callcapture", "ERROR"):
+            self.archive.tick(True)
+        start.assert_not_called()
+        self.assertIn(self.ready, self.archive.unreadable)
+        self.assertEqual(list(outside.iterdir()), [])
+
     def test_sound_check_discard_at_stop_and_after_playback_never_discards_a_call(self):
         controller = Controller.__new__(Controller)
         controller.mode = "mic"
@@ -239,6 +288,33 @@ class ControllerTests(unittest.TestCase):
     def test_stale_panel_status(self):
         write_json(self.root / "ui-status.json", {"heartbeat": time.time() - 6, "phase": "idle"})
         self.assertIsNone(current_status(self.root))
+
+    def test_hidden_idle_shortcut_bypasses_next_refresh(self):
+        state = {"phase": "idle", "panel_visible": False}
+        controller = Mock(mode="mic", done=False, next_sources=200, next_heartbeat=200,
+                          saw_check=False, reported_warning="", last_state=state, tray=None,
+                          hide_after_finish=None, confirm_until=None, idle_refresh_at=0)
+        controller.recorder = Mock(bound=True, checking=False, quitting=False, phase="idle", warning="", pending=None)
+        controller.events = SimpleQueue()
+        controller.requests = self.root / "requests"
+        controller.state.return_value = state
+        controller.receive.side_effect = lambda: Controller.receive(controller)
+        with patch("main.time.monotonic", return_value=100):
+            Controller.poll(controller)
+            self.assertGreater(controller.idle_refresh_at, 100)
+            controller.recorder.tick.reset_mock()
+            controller.archive.tick.reset_mock()
+            controller.receive.reset_mock()
+
+            Controller.poll(controller)
+            controller.recorder.tick.assert_not_called()
+            controller.archive.tick.assert_not_called()
+            controller.receive.assert_not_called()
+            controller.panel.update.assert_not_called()
+
+            controller.events.put("hotkey-toggle")
+            Controller.poll(controller)
+            controller.ui_action.assert_called_once_with("hotkey-toggle")
 
     def test_transient_response_read_retries_without_sending_command_twice(self):
         folder = self.root / "requests" / "example-panel"

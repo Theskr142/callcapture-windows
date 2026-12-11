@@ -96,6 +96,27 @@ class Archive:
     def files(self, suffix):
         return sorted(self.recordings.glob("*/*.mkv." + suffix))
 
+    def pending_receipts(self):
+        # Completion receipts survive restarts. Look up finished transcripts one
+        # directory at a time instead of resolving three paths for every old call.
+        # This snapshot only skips work. Every possible job still goes through paths().
+        previous_day = None
+        for marker in self.files("ready"):
+            day = marker.parent.name
+            if day != previous_day:
+                previous_day = day
+                finished = set()
+                folder = self.transcripts / day
+                try:
+                    if DAY.fullmatch(day) and folder.resolve() == folder:
+                        with os.scandir(folder) as entries:
+                            finished = {entry.name for entry in entries
+                                        if entry.is_file(follow_symlinks=False)}
+                except OSError:
+                    pass  # Missing or unreadable folders take the usual per-receipt path.
+            if marker.name[:-len(".mkv.ready")] + ".txt" not in finished:
+                yield marker
+
     def paths(self, marker):
         source = marker.with_suffix("")
         target = self.transcripts / source.parent.name / (source.stem + ".txt")
@@ -168,7 +189,7 @@ class Archive:
         self.failed_count = len(self.files("failed"))
         if self.worker is not None:
             return
-        for marker in self.files("ready"):
+        for marker in self.pending_receipts():
             try:
                 source, target = self.paths(marker)
                 if (target.exists() or not source.is_file() or source.with_suffix(".mkv.failed").exists()

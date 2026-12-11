@@ -86,6 +86,7 @@ class Controller:
         self.done = False
         self.quit_deadline = self.quit_check = 0
         self.next_heartbeat = 0
+        self.idle_refresh_at = 0
         self.last_state = None
         if not options.no_hotkeys and (options.hotkeys or self.settings.get("hotkeys") is True):
             self.set_hotkeys(True)
@@ -181,6 +182,7 @@ class Controller:
         write_json(self.settings_path, self.settings)
 
     def dispatch(self, action):
+        self.idle_refresh_at = 0
         shortcut = action in ("hotkey-toggle", "hotkey-discard")
         if shortcut:
             action = action.removeprefix("hotkey-")
@@ -373,6 +375,12 @@ class Controller:
         self.hide()
 
     def poll(self):
+        # The tray and global hotkey threads enqueue actions independently of
+        # Tk. Check that queue promptly without doing disk or widget work.
+        if time.monotonic() < self.idle_refresh_at and self.events.empty():
+            self.window.after(75, self.poll)
+            return
+        self.idle_refresh_at = 0
         try:
             self.recorder.tick(self.mode)
             now = time.monotonic()
@@ -410,20 +418,25 @@ class Controller:
                 self.archive.tick(self.recorder.phase in ("idle", "offline") or self.recorder.phase.startswith("error:"))
             self.settle_shortcut()
             state = self.state()
-            title, _ = self.panel.update(state)
-            if self.tray:
-                self.tray.update(title, state)
-            if now >= self.next_heartbeat or state != self.last_state:
+            changed = state != self.last_state
+            if changed or state["phase"] == "recording":
+                title, _ = self.panel.update(state)
+                if self.tray:
+                    self.tray.update(title, state)
+            if now >= self.next_heartbeat or changed:
                 write_json(self.home / "ui-status.json", {**state, "heartbeat": time.time()})
                 self.last_state = state
                 self.next_heartbeat = now + 0.7
+            if (state["phase"] == "idle" and not state["panel_visible"] and not rec.pending
+                    and self.hide_after_finish is None and self.confirm_until is None):
+                self.idle_refresh_at = now + 0.75
         except Exception:
             log.exception("Controller refresh failed")
             self.notice("A recorder action failed. See the application log.")
         if self.done:
             self.window.quit()
         else:
-            self.window.after(150, self.poll)
+            self.window.after(75 if self.idle_refresh_at else 150, self.poll)
 
     def close(self):
         try:

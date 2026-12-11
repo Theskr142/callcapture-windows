@@ -80,6 +80,7 @@ open_file = api(k, "CreateFileW", w.HANDLE, w.LPCWSTR, w.DWORD, w.DWORD,
 resume = api(k, "ResumeThread", w.DWORD, w.HANDLE)
 wait = api(k, "WaitForSingleObject", w.DWORD, w.HANDLE, w.DWORD)
 open_process = api(k, "OpenProcess", w.HANDLE, w.DWORD, w.BOOL, w.DWORD)
+get_process_times = api(k, "GetProcessTimes", w.BOOL, w.HANDLE, *(c.POINTER(w.FILETIME),) * 4)
 create_process = api(k, "CreateProcessW", w.BOOL, w.LPCWSTR, w.LPWSTR, c.c_void_p, c.c_void_p,
                      w.BOOL, w.DWORD, c.c_void_p, w.LPCWSTR, c.POINTER(Startup), c.POINTER(ProcessInfo))
 snapshot = api(k, "CreateToolhelp32Snapshot", w.HANDLE, w.DWORD, w.DWORD)
@@ -329,8 +330,13 @@ class InstalledPanel:
     def record(self, mode):
         self.action("mode-" + mode)
         self.expect_panel(False)
+        pressed = time.monotonic()
         self.press(1)
+        until(lambda: is_visible(self.window()), "shortcut to show the recorder window", timeout=3)
+        opened = time.monotonic()
         self.phase("recording")
+        print(f"Hidden {self.hotkeys[0]} in {mode} mode: window visible in {opened - pressed:.2f}s,"
+              f" recording observed in {time.monotonic() - pressed:.2f}s", flush=True)
         self.expect_panel(True, compact=True)
         if mode == "app":
             try:
@@ -468,6 +474,32 @@ def expect_inputs_off(app):
     until(released, "idle recorder to release both audio inputs and clear its meters")
 
 
+def measure_hidden_idle(app):
+    def controller_cpu_seconds():
+        created, exited, kernel, user = (w.FILETIME() for _ in range(4))
+        checked(get_process_times(app.app_handle, c.byref(created), c.byref(exited),
+                                  c.byref(kernel), c.byref(user)))
+        return sum((t.dwHighDateTime << 32) + t.dwLowDateTime for t in (kernel, user)) / 10_000_000
+
+    app.expect_panel(False)
+    first = until(app.status, "initial hidden status")["heartbeat"]
+    start = time.monotonic()
+    cpu_start = controller_cpu_seconds()
+    while time.monotonic() - start < 6:
+        state = until(app.status, "fresh hidden status", timeout=1)
+        assert state["phase"] == "idle" and not state["panel_visible"], state
+        assert not state["sound_check"] and not state["worker_pid"], state
+        assert state["hotkeys"] == list(app.hotkeys) and state["levels"] == [None, None], state
+        time.sleep(.25)
+    elapsed = time.monotonic() - start
+    cpu = controller_cpu_seconds() - cpu_start
+    assert state["heartbeat"] > first, "hidden status heartbeat did not advance"
+    cores = os.cpu_count() or 1
+    print(f"PASS hidden Ready stayed responsive for {elapsed:.1f}s;"
+          f" controller used {cpu:.3f} CPU seconds ({100 * cpu / elapsed / cores:.3f}% of {cores} CPUs)",
+          flush=True)
+
+
 def exercise_idle_sources(app, data):
     expect_inputs_off(app)
     app.fixture_health("app-missing")
@@ -596,6 +628,7 @@ def exercise(home, scratch, hotkeys=("F5", "F4")):
         assert app.action("status")["instance"] == app.instance
         assert app.status()["tray_visible"]
         app.hide_to_tray()
+        measure_hidden_idle(app)
         app.action("show")
         until(lambda: app.status().get("panel_visible"), "show from tray")
         print("PASS hide and reopen panel while tray remains active", flush=True)
