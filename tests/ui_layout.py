@@ -135,6 +135,14 @@ def main():
             window.update()
             assert tuple(label["text"] for label in panel.activity) == ("Off", "Off")
             assert panel.clock["text"] == "00:00" and panel.status["text"] == "Ready to record"
+            state.update(saved_seconds=754, worker_pid=42)
+            panel.update(state)
+            window.update()
+            assert panel.status["text"] == "Recording saved" and panel.clock["text"] == "12:34"
+            assert str(panel.primary["state"]) == "normal"
+            assert_fits(window)
+            state.update(saved_seconds=None, worker_pid=None)
+            panel.update(state)
             assert all(graph.coords(fill)[2] == 0 for _, graph, fill in panel.meters)
             assert not panel.compact_discard_check.winfo_ismapped()
 

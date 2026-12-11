@@ -277,8 +277,9 @@ class ControllerTests(unittest.TestCase):
         controller = Controller.__new__(Controller)
         controller.mode = "mic"
         controller.notice = self.messages.append
+        controller.confirm_until = None
         controller.hide = Mock()
-        controller.panel = Mock()
+        controller.panel = Mock(expanded=False)
         controller.hide_after_finish = None
         controller.source_problem = Mock(return_value=None)
         controller.check = SoundCheck(self.archive.home)
@@ -298,7 +299,7 @@ class ControllerTests(unittest.TestCase):
             ("hotkey-discard", "discard delayed", "error: Could not confirm discard", False),
             ("hotkey-toggle", "save delayed", "stop unconfirmed", False),
             ("hotkey-toggle", "save delayed", "show", False),
-            ("save", "save delayed", "idle", False),
+            ("save", "save delayed", "idle", True),
             ("discard", "discard delayed", "idle", False),
         ):
             with self.subTest(action=action, outcome=outcome):
@@ -325,7 +326,31 @@ class ControllerTests(unittest.TestCase):
                 rec.tick("mic")
                 controller.settle_shortcut()
                 controller.settle_shortcut()
+                controller.hide.assert_not_called()
+                if should_hide:
+                    self.assertIsNotNone(controller.confirm_until)
+                    with patch("main.time.monotonic", return_value=controller.confirm_until + 0.01):
+                        controller.settle_shortcut()
                 self.assertEqual(controller.hide.call_count, int(should_hide))
+
+    def test_new_call_cancels_saved_confirmation(self):
+        controller = self.shortcut_controller()
+        rec = controller.recorder
+        status = rec.control / "obs.status"
+        status.write_text("recording\n")
+        controller.dispatch("hotkey-toggle")
+        (rec.control / "obs.ack").write_text(rec.pending[1] + "\n")
+        status.write_text("idle\n")
+        rec.tick("mic")
+        controller.settle_shortcut()
+        deadline = controller.confirm_until
+        self.assertIsNotNone(deadline)
+        controller.dispatch("hotkey-toggle")
+        with patch("main.time.monotonic", return_value=deadline + 1):
+            controller.settle_shortcut()
+        self.assertEqual(rec.pending[0], "start")
+        self.assertIsNone(controller.confirm_until)
+        controller.hide.assert_not_called()
 
     def test_save_without_obs_ack_keeps_window_visible(self):
         controller = self.shortcut_controller()

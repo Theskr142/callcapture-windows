@@ -360,6 +360,8 @@ class InstalledPanel:
             assert self.status()["phase"] == "recording"
         self.press(1)
         self.phase("idle")
+        saved = self.status()
+        assert saved["panel_visible"] and saved["saved_seconds"] >= 10, saved
         expect_inputs_off(self)
         self.expect_panel(False)
         if mode == "app":

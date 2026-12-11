@@ -351,6 +351,11 @@ class Panel:
                      "stopping": "Saving sound check", "discarding": "Discarding sound check"}.get(phase, title)
         if phase == "idle" and not can_start:
             title = "Choose available sources"
+        saved_seconds = state.get("saved_seconds") if phase == "idle" else None
+        if saved_seconds is not None:
+            title = "Recording saved"
+        elif state.get("save_unconfirmed") and phase == "idle":
+            title = "Save unconfirmed"
         if phase == "recording" and state["warning"]:
             title += " · Check sources"
         color = RED if phase == "recording" else TEAL if phase == "idle" and can_start else AMBER
@@ -435,7 +440,7 @@ class Panel:
             if live:
                 self.show(activate=False)
             self.pinned = live
-        minutes, seconds = divmod(state["elapsed"], 60)
+        minutes, seconds = divmod(saved_seconds if saved_seconds is not None else state["elapsed"], 60)
         self.clock.configure(text=f"{minutes:02d}:{seconds:02d}")
         for index, ((_, graph, fill), db, heard) in enumerate(zip(self.meters, state["levels"], state["last_heard"])):
             off = ready or (index == 1 and mode == "mic")

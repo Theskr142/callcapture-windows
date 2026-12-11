@@ -63,6 +63,9 @@ class Controller:
         self.saw_check = False
         self.discarding_check = False
         self.hide_after_finish = None
+        self.saved_seconds = 0
+        self.confirm_until = None
+        self.save_unconfirmed = False
         self.earlier_discards = set()
         self.closing_discards = None
         self.reported_warning = ""
@@ -208,6 +211,8 @@ class Controller:
                     return
             if action in ("start", "sound-check") and ready:
                 self.hide_after_finish = None
+                self.confirm_until = None
+                self.save_unconfirmed = False
                 if shortcut:
                     self.panel.show(activate=False)
                 problem = self.source_problem()
@@ -223,6 +228,11 @@ class Controller:
             self.recorder.dispatch(action, self.mode)
             if shortcut and action in ("save", "discard", "discard-check"):
                 self.hide_after_finish = "save-check" if action == "save" and rec.checking else action
+            if action == "save" and not rec.checking:
+                self.saved_seconds = max(0, int(time.time() - rec.started)) if rec.started else 0
+                self.hide_after_finish = "save"
+                self.save_unconfirmed = False
+                self.panel.show(activate=False)
             if action == "sound-check":
                 self.saw_check = True
                 self.discarding_check = False
@@ -230,6 +240,7 @@ class Controller:
                 self.discarding_check = True
             self.last_notice = ""
         elif action == "show":
+            self.confirm_until = None
             self.hide_after_finish = None
             self.panel.show()
         elif action.startswith(("mode-", "select-app:", "select-mic:")):
@@ -293,7 +304,8 @@ class Controller:
         now = time.monotonic()
         return {**self.catalog, "phase": rec.phase, "mode": rec.meter_mode or self.mode,
                 "app_id": rec.app_id, "microphone_id": rec.microphone_id,
-                "can_start": not self.source_problem(), "sound_check": rec.checking,
+                "saved_seconds": self.saved_seconds if self.confirm_until is not None else None,
+                "save_unconfirmed": self.save_unconfirmed, "can_start": not self.source_problem(), "sound_check": rec.checking,
                 "can_replay_check": self.check.sample is not None and not self.check.cleanup_pending,
                 "can_discard_check": self.check.can_discard,
                 "last_heard": [None if t is None else int(now - t)
@@ -323,11 +335,18 @@ class Controller:
 
     def settle_shortcut(self):
         action = self.hide_after_finish
+        if self.confirm_until is not None:
+            if time.monotonic() >= self.confirm_until:
+                self.confirm_until = None
+                if self.recorder.phase == "idle" and not self.panel.expanded:
+                    self.hide()
+            return
         if action is None:
             return
         rec = self.recorder
         if rec.command_unconfirmed or rec.phase.startswith("error:") or rec.phase in (
                 "offline", "connection lost", "stop unconfirmed"):
+            self.save_unconfirmed = action == "save"
             self.hide_after_finish = None
             return
         if rec.phase != "idle" or rec.pending or self.saw_check:
@@ -344,6 +363,9 @@ class Controller:
             if any(path.exists() for path in self.closing_discards):
                 return
         self.hide_after_finish = None
+        if action == "save":
+            self.confirm_until = time.monotonic() + 3
+            return
         if action == "discard-check" and self.check.can_discard:
             return
         if action == "save-check" and (not self.check.sample or self.check.cleanup_pending):
