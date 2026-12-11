@@ -90,6 +90,9 @@ window_pid = api(u, "GetWindowThreadProcessId", w.DWORD, w.HWND, c.POINTER(w.DWO
 title = api(u, "GetWindowTextW", c.c_int, w.HWND, w.LPWSTR, c.c_int)
 callback = c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
 enum_windows = api(u, "EnumDesktopWindows", w.BOOL, w.HANDLE, callback, w.LPARAM)
+is_visible = api(u, "IsWindowVisible", w.BOOL, w.HWND)
+is_minimized = api(u, "IsIconic", w.BOOL, w.HWND)
+get_client_rect = api(u, "GetClientRect", w.BOOL, w.HWND, c.POINTER(w.RECT))
 
 
 def checked(value):
@@ -229,6 +232,7 @@ class InstalledPanel:
         state = until(own_ready, "fresh installed panel and dedicated OBS", 65)
         assert state["hotkeys"] == list(self.hotkeys) and state["panel_visible"], state
         self.hwnd = until(self.window, "the installed status window on the private desktop")
+        self.compact_height = self.panel_height(self.hwnd)
         assert_window_icons(self.hwnd)
         assert_taskbar_group(self.hwnd, self.home)
         print(f"PASS installed panel and dedicated OBS ready; {'/'.join(self.hotkeys)} registered on private desktop;",
@@ -292,6 +296,24 @@ class InstalledPanel:
     def phase(self, value):
         return until(lambda: self.status().get("phase") == value, "recorder phase " + value)
 
+    def panel_height(self, hwnd):
+        rect = w.RECT()
+        checked(get_client_rect(hwnd, c.byref(rect)))
+        return rect.bottom - rect.top
+
+    def expect_panel(self, visible, *, compact=False):
+        # Confirm both what Tk reports and what Windows actually displays. The tray,
+        # recorder process and registered hotkeys must survive the window closing.
+        def matches():
+            state = self.status()
+            hwnd = self.window()
+            if not hwnd or state.get("panel_visible") is not visible:
+                return False
+            shown = bool(is_visible(hwnd)) and not is_minimized(hwnd)
+            return (shown == visible and state["tray_visible"] and state["hotkeys"] == list(self.hotkeys)
+                    and (not compact or self.panel_height(hwnd) == self.compact_height))
+        until(matches, "visible compact recorder" if compact else "visible panel" if visible else "recorder in tray")
+
     def hide_to_tray(self):
         checked(post_window(self.hwnd, 0x10, 0, 0))
         until(lambda: self.status().get("panel_visible") is False, "hide to tray")
@@ -304,12 +326,11 @@ class InstalledPanel:
 
     def record(self, mode):
         self.action("mode-" + mode)
-        if mode == "app":
-            self.hide_to_tray()
+        self.expect_panel(False)
         self.press(1)
         self.phase("recording")
+        self.expect_panel(True, compact=True)
         if mode == "app":
-            until(lambda: self.status().get("panel_visible"), "start shortcut restores the panel from the tray")
             try:
                 self.action("mode-system")
             except RuntimeError as error:
@@ -337,9 +358,11 @@ class InstalledPanel:
             assert self.status()["phase"] == "recording"
         self.press(1)
         self.phase("idle")
+        self.expect_panel(False)
         if mode == "app":
             self.fixture_health("ok")
-        print(f"PASS {self.hotkeys[0]} start/save; live meters and timer in", mode, flush=True)
+        print(f"PASS {self.hotkeys[0]} reopens compact, saves and hides to tray; live meters and timer in", mode,
+              flush=True)
 
     def stop(self, interrupt=False):
         if interrupt:
@@ -493,12 +516,28 @@ def exercise_sound_check(app, media, data):
         else:
             app.action("discard-check")
         assert_check_cleared(app, data)
+        app.expect_panel(not use_hotkey)
     print(f"PASS Discard sound check and {app.hotkeys[1]} both clear an active check with an empty archive", flush=True)
+    app.action("sound-check")
+    app.phase("recording")
+    app.expect_panel(True)
+    app.press(1)
+    until(lambda: app.status().get("can_replay_check") and not app.status().get("sound_check"),
+          "early sound-check save to become playable")
+    app.expect_panel(False)
+    app.action("show")
+    app.expect_panel(True)
+    assert app.status()["can_replay_check"]
+    app.action("discard-check")
+    assert_check_cleared(app, data)
+    app.expect_panel(True)
+    print(f"PASS {app.hotkeys[0]} ends an early sound check and hides; reopening offers its sample", flush=True)
     app.action("sound-check")
     until(lambda: app.status().get("sound_check") and app.status().get("phase") == "recording",
           "temporary sound check recording")
     until(lambda: app.status().get("can_replay_check") and not app.status().get("sound_check"),
           "sound check to stop automatically and become playable", 30)
+    app.expect_panel(True)
     assert "Both sources heard." in app.status().get("last_notice", "")
     assert not any(path.is_file() for path in data.rglob("*")), "Sound check modified the call archive."
     checks = list((app.home / "SoundCheck").glob("Check-*.mkv"))
@@ -518,9 +557,10 @@ def exercise_sound_check(app, media, data):
     for name in CUES:
         score, start, _ = match(playback, samples_from_wav(media / (name + ".wav")))
         assert score > 0.75 and abs(start - CUES[name][0]) < 1.75, (name, score, start)
-    app.action("discard-check")
+    app.press(2)
     assert_check_cleared(app, data)
-    print("PASS automatic sound check, both phrases in playback, discard of completed sample and playback",
+    app.expect_panel(False)
+    print("PASS automatic sound check stays visible for playback; discard removes the sample and hides the panel",
           flush=True)
 
 
@@ -585,8 +625,10 @@ def exercise(home, scratch, hotkeys=("F5", "F4")):
         app.phase("idle")
         until(lambda: not discarded.exists() and not discarded.with_suffix(".mkv.discard").exists(),
               "removal of discarded media")
+        app.expect_panel(False)
         assert {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in data.rglob("*") if p.is_file()} == original
-        print(f"PASS {app.hotkeys[1]} discard; three saved calls and transcripts still match their hashes", flush=True)
+        print(f"PASS {app.hotkeys[1]} discards and hides to tray; three saved calls and transcripts still match their hashes",
+              flush=True)
         app.stop()
         print("PASS graceful quit; synthetic package end-to-end verified", flush=True)
     finally:

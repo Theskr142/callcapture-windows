@@ -286,7 +286,7 @@ class Hotkeys:
             msg = wintypes.MSG()
             while user32.GetMessageW(ctypes.byref(msg), None, 0, 0) > 0:
                 if msg.message == 0x312 and msg.wParam in (1, 2):
-                    self.events.put("toggle" if msg.wParam == 1 else "discard")
+                    self.events.put("hotkey-toggle" if msg.wParam == 1 else "hotkey-discard")
         finally:
             for ident in ids:
                 user32.UnregisterHotKey(None, ident)

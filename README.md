@@ -31,12 +31,14 @@ Use **Sound check (10 s)** to record a short sample with the same routing as you
 
 | Control | What it does |
 | --- | --- |
-| Start / Save or **F5** | Check source availability and microphone data, then start. Wait for **Recording** and press again to save. |
-| Discard or **F4** | Cancel preflight or discard the active recording. The discarded call is excluded from transcription. |
+| Start / Save or **F5** | Check source availability and microphone data, then start. Wait for **Recording** and press **F5** again to save. The panel hides once the save is confirmed and the transcript continues in the background. The next **F5** opens the compact panel and starts a new call. |
+| Discard or **F4** | Cancel preflight or discard the active recording. **F4** hides the panel after the discard completes. During a sound check, or while its temporary sample is available, **F4** clears that sample. |
 | Global shortcuts checkbox | Opt in to F5 and F4 across apps while CallCapture is running. Turn shortcuts off to return the keys to other apps. If Windows reports a conflict, the panel buttons still work. |
 | Tray icon | A mint waveform means ready, a coral record dot means recording, an hourglass means busy, and an exclamation mark means the recorder needs attention. Hover for its status or right-click for controls. |
 
 The panel distinguishes a quiet source from a microphone, playback device or selected app that disappears. If a source disconnects during a call, check its warning. The recording continues with the available audio. You can reconnect the source or save the partial call and choose a different one. Verify the meters when audio resumes. App capture availability depends on what Windows and OBS can capture. Check the actual app and audio route before an important call.
+
+The tray icon stays available after a shortcut save or discard. Open it to see the idle meters again. The on-screen buttons keep the panel open. If saving or discarding needs attention, the panel stays visible.
 
 ## Recordings and transcripts
 

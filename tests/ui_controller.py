@@ -9,7 +9,7 @@ import sys
 import tempfile
 import time
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import uuid
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -280,6 +280,106 @@ class ControllerTests(unittest.TestCase):
         self.assertFalse(rec.wait_discard)
         self.assertEqual((rec.control / "obs.command").read_text().splitlines()[0], "discard")
 
+    def shortcut_controller(self):
+        controller = Controller.__new__(Controller)
+        controller.mode = "mic"
+        controller.notice = self.messages.append
+        controller.hide = Mock()
+        controller.panel = Mock()
+        controller.hide_after_finish = None
+        controller.source_problem = Mock(return_value=None)
+        controller.check = SoundCheck(self.archive.home)
+        controller.archive = self.archive
+        controller.saw_check = controller.discarding_check = False
+        rec = controller.recorder = Recorder(self.archive.home, self.archive.recordings, None, controller.notice)
+        rec.control.mkdir()
+        rec.bound = True
+        return controller
+
+    def test_shortcut_hides_only_after_confirmed_completion_and_respects_reopen(self):
+        controller = self.shortcut_controller()
+        rec = controller.recorder
+        status = rec.control / "obs.status"
+        for action, delayed, outcome, should_hide in (
+            ("hotkey-toggle", "save delayed", "idle", True),
+            ("hotkey-discard", "discard delayed", "error: Could not confirm discard", False),
+            ("hotkey-toggle", "save delayed", "stop unconfirmed", False),
+            ("hotkey-toggle", "save delayed", "show", False),
+            ("save", "save delayed", "idle", False),
+            ("discard", "discard delayed", "idle", False),
+        ):
+            with self.subTest(action=action, outcome=outcome):
+                controller.hide_after_finish = None
+                controller.hide.reset_mock()
+                rec.pending = None
+                status.write_text("recording\n")
+                controller.dispatch(action)
+                self.assertIsNotNone(rec.pending)
+                (rec.control / "obs.ack").write_text(rec.pending[1] + "\n")
+                status.write_text(delayed + "\n")
+                rec.tick("mic")
+                controller.settle_shortcut()
+                controller.hide.assert_not_called()
+                if outcome == "show":
+                    controller.dispatch("show")
+                    controller.panel.show.assert_called()
+                elif outcome != "idle":
+                    status.write_text(outcome + "\n")
+                    rec.tick("mic")
+                    controller.settle_shortcut()
+                    controller.hide.assert_not_called()
+                status.write_text("idle\n")
+                rec.tick("mic")
+                controller.settle_shortcut()
+                controller.settle_shortcut()
+                self.assertEqual(controller.hide.call_count, int(should_hide))
+
+    def test_save_without_obs_ack_keeps_window_visible(self):
+        controller = self.shortcut_controller()
+        rec = controller.recorder
+        status = rec.control / "obs.status"
+        status.write_text("recording\n")
+        controller.dispatch("hotkey-toggle")
+        command, token, _ = rec.pending
+        rec.pending = command, token, time.monotonic() - 1
+        status.write_text("idle\n")
+        rec.tick("mic")
+        self.assertTrue(rec.command_unconfirmed)
+        controller.settle_shortcut()
+        (rec.control / "obs.ack").write_text(token + "\n")
+        rec.tick("mic")
+        controller.settle_shortcut()
+        controller.hide.assert_not_called()
+
+    def test_f4_waits_for_its_locked_recording_and_respects_show_or_a_new_call(self):
+        controller = self.shortcut_controller()
+        rec = controller.recorder
+        status = rec.control / "obs.status"
+        for followup in (None, "show", "hotkey-toggle"):
+            with self.subTest(followup=followup):
+                controller.hide.reset_mock()
+                self.file.write_bytes(b"synthetic call")
+                status.write_text("recording\n")
+                controller.dispatch("hotkey-discard")
+                (rec.control / "obs.ack").write_text(rec.pending[1] + "\n")
+                self.discard.write_text("CallCapture F4 discard\n")
+                status.write_text("idle\n")
+                rec.tick("mic")
+                with self.file.open("rb"):
+                    self.archive.process_discards()
+                    controller.settle_shortcut()
+                    self.assertTrue(self.discard.exists())
+                    controller.hide.assert_not_called()
+                    if followup:
+                        controller.dispatch(followup)
+                self.archive.process_discards()
+                self.assertFalse(self.discard.exists() or self.file.exists())
+                controller.settle_shortcut()
+                self.assertEqual(controller.hide.call_count, int(followup is None))
+                if followup == "hotkey-toggle":
+                    self.assertEqual(rec.pending[0], "start")
+                    controller.panel.show.assert_called_with(activate=False)
+
     def test_hotkeys_dispatch_and_conflict_on_isolated_desktop(self):
         # An invisible desktop owns these test registrations. The test never sends
         # keystrokes to the input desktop or changes any other program's bindings.
@@ -310,7 +410,7 @@ class ControllerTests(unittest.TestCase):
         available = TestKeys(("F22", "F21"), queue)
         self.addCleanup(available.close)
         self.assertFalse(available.error)
-        for ident, expected in ((1, "toggle"), (2, "discard")):
+        for ident, expected in ((1, "hotkey-toggle"), (2, "hotkey-discard")):
             self.assertTrue(user32.PostThreadMessageW(first.thread_id, 0x312, ident, 0))
             self.assertEqual(queue.get(timeout=2), expected)
 

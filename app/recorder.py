@@ -31,6 +31,7 @@ class Recorder:
         self.phase = "booting"
         self.reported = None
         self.pending = None
+        self.command_unconfirmed = False
         self.wait_discard = False
         self.live_before_dropout = False
         self.started = None
@@ -85,6 +86,7 @@ class Recorder:
         atomic_text(self.control / "obs.command",
                     "\n".join(fields) + "\n")
         self.pending = command, token, time.monotonic() + 7
+        self.command_unconfirmed = False
 
     def dispatch(self, action, mode):
         if self.quitting:
@@ -255,6 +257,7 @@ class Recorder:
                 self.pending = None
             elif now > deadline:
                 self.pending = None
+                self.command_unconfirmed = True
                 self.notice("OBS did not confirm the action. Check the panel before retrying.")
             else:
                 return

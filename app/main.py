@@ -62,6 +62,9 @@ class Controller:
         self.check = SoundCheck(home)
         self.saw_check = False
         self.discarding_check = False
+        self.hide_after_finish = None
+        self.earlier_discards = set()
+        self.closing_discards = None
         self.reported_warning = ""
         self.keys = options.hotkeys or ("F5", "F4")
         self.hotkeys = None
@@ -175,10 +178,15 @@ class Controller:
         write_json(self.settings_path, self.settings)
 
     def dispatch(self, action):
+        shortcut = action in ("hotkey-toggle", "hotkey-discard")
+        if shortcut:
+            action = action.removeprefix("hotkey-")
         if action in ("toggle", "start", "save", "discard", "discard-check", "sound-check"):
             rec = self.recorder
             rec.tick(self.mode)
             ready = rec.phase == "idle" or rec.phase.startswith("error:")
+            if action == "toggle":
+                action = "save" if rec.phase in ("recording", "save delayed") else "start"
             if action == "discard" and (rec.checking or ready and (self.saw_check or self.check.can_discard)):
                 action = "discard-check"
             if action == "discard-check":
@@ -186,15 +194,22 @@ class Controller:
                     self.check.clear()
                     self.saw_check = self.discarding_check = False
                     self.notice("Sound check discarded.")
+                    if shortcut:
+                        self.hide_after_finish = None
+                        self.hide()
                     return
                 if rec.checking and self.discarding_check and (rec.pending or rec.phase == "discarding"):
                     return  # A second click can arrive before the panel refreshes.
                 if rec.checking and rec.pending and rec.pending[0] == "stop":
                     # Finish closing the MKV before erasing it. Never overwrite the pending Save.
                     self.discarding_check = True
+                    if shortcut:
+                        self.hide_after_finish = action
                     return
-            if action in ("toggle", "start", "sound-check") and (
-                    self.recorder.phase == "idle" or self.recorder.phase.startswith("error:")):
+            if action in ("start", "sound-check") and ready:
+                self.hide_after_finish = None
+                if shortcut:
+                    self.panel.show(activate=False)
                 problem = self.source_problem()
                 if problem:
                     raise ValueError(problem)
@@ -202,7 +217,12 @@ class Controller:
             if action == "sound-check":
                 self.require_idle()
                 self.check.clear()
+            if shortcut and action == "discard" and self.hide_after_finish != action:
+                self.earlier_discards = set(self.archive.files("discard"))
+                self.closing_discards = None
             self.recorder.dispatch(action, self.mode)
+            if shortcut and action in ("save", "discard", "discard-check"):
+                self.hide_after_finish = "save-check" if action == "save" and rec.checking else action
             if action == "sound-check":
                 self.saw_check = True
                 self.discarding_check = False
@@ -210,6 +230,7 @@ class Controller:
                 self.discarding_check = True
             self.last_notice = ""
         elif action == "show":
+            self.hide_after_finish = None
             self.panel.show()
         elif action.startswith(("mode-", "select-app:", "select-mic:")):
             self.change_source(action)
@@ -300,6 +321,35 @@ class Controller:
         else:
             self.notice("Sound check discarded.")
 
+    def settle_shortcut(self):
+        action = self.hide_after_finish
+        if action is None:
+            return
+        rec = self.recorder
+        if rec.command_unconfirmed or rec.phase.startswith("error:") or rec.phase in (
+                "offline", "connection lost", "stop unconfirmed"):
+            self.hide_after_finish = None
+            return
+        if rec.phase != "idle" or rec.pending or self.saw_check:
+            return
+        if action == "discard":
+            if self.closing_discards is None:
+                # Only wait for this call. Older receipts may need separate manual review.
+                self.closing_discards = set(self.archive.files("discard")) - self.earlier_discards
+                if self.closing_discards:
+                    self.archive.next_scan = 0
+            if self.closing_discards & self.archive.unreadable:
+                self.hide_after_finish = None
+                return
+            if any(path.exists() for path in self.closing_discards):
+                return
+        self.hide_after_finish = None
+        if action == "discard-check" and self.check.can_discard:
+            return
+        if action == "save-check" and (not self.check.sample or self.check.cleanup_pending):
+            return
+        self.hide()
+
     def poll(self):
         try:
             self.recorder.tick(self.mode)
@@ -336,6 +386,7 @@ class Controller:
                 self.quit_check = now + 0.5
             if not self.recorder.quitting and not self.done:
                 self.archive.tick(self.recorder.phase in ("idle", "offline") or self.recorder.phase.startswith("error:"))
+            self.settle_shortcut()
             rec.preview(self.mode, self.window.state() in ("normal", "zoomed"))
             state = self.state()
             title, _ = self.panel.update(state)
