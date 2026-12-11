@@ -24,6 +24,41 @@ user32.PostThreadMessageW.argtypes = (wintypes.DWORD, wintypes.UINT, wintypes.WP
 user32.GetMessageW.argtypes = (ctypes.POINTER(wintypes.MSG), wintypes.HWND, wintypes.UINT, wintypes.UINT)
 
 
+class MonitorInfo(ctypes.Structure):
+    _fields_ = [("size", wintypes.DWORD), ("monitor", wintypes.RECT), ("work", wintypes.RECT),
+                ("flags", wintypes.DWORD)]
+
+
+user32.MonitorFromWindow.argtypes = (wintypes.HWND, wintypes.DWORD)
+user32.MonitorFromWindow.restype = wintypes.HANDLE
+user32.GetMonitorInfoW.argtypes = (wintypes.HANDLE, ctypes.POINTER(MonitorInfo))
+user32.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
+user32.SetWindowPos.argtypes = (wintypes.HWND, wintypes.HWND, ctypes.c_int, ctypes.c_int,
+                                ctypes.c_int, ctypes.c_int, wintypes.UINT)
+user32.ShowWindow.argtypes = (wintypes.HWND, ctypes.c_int)
+
+
+def dock_panel(hwnd, margin, previous=None):
+    """Place the outer window inside the primary work area, including title bar and borders."""
+    frame = wintypes.RECT()
+    if not user32.GetWindowRect(hwnd, ctypes.byref(frame)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    current = (frame.left, frame.top)
+    if previous is not None and current != previous:
+        return None  # The user dragged the panel. Leave it there until it is reopened.
+    primary = user32.MonitorFromWindow(None, 1)  # MONITOR_DEFAULTTOPRIMARY
+    info = MonitorInfo(size=ctypes.sizeof(MonitorInfo))
+    if not primary or not user32.GetMonitorInfoW(primary, ctypes.byref(info)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    x = max(info.work.left, info.work.right - margin - (frame.right - frame.left))
+    y = max(info.work.top, info.work.bottom - margin - (frame.bottom - frame.top))
+    if (x, y) != current:
+        # SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
+        if not user32.SetWindowPos(hwnd, None, x, y, 0, 0, 0x0015):
+            raise ctypes.WinError(ctypes.get_last_error())
+    return x, y
+
+
 class Instance:
     def __init__(self, home):
         identity = hashlib.sha256(os.path.normcase(str(home.resolve())).encode()).hexdigest()

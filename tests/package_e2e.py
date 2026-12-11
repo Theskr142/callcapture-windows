@@ -226,6 +226,10 @@ class InstalledPanel:
     def phase(self, value):
         return until(lambda: self.status().get("phase") == value, "recorder phase " + value)
 
+    def hide_to_tray(self):
+        checked(post_window(self.hwnd, 0x10, 0, 0))
+        until(lambda: self.status().get("panel_visible") is False, "hide to tray")
+
     def fixture_health(self, value):
         path = self.home / "Control/fixture-health.command"
         temp = path.with_suffix(".tmp")
@@ -234,9 +238,12 @@ class InstalledPanel:
 
     def record(self, mode):
         self.action("mode-" + mode)
+        if mode == "app":
+            self.hide_to_tray()
         self.press(1)
         self.phase("recording")
         if mode == "app":
+            until(lambda: self.status().get("panel_visible"), "F5 restores the recording panel from the tray")
             try:
                 self.action("mode-system")
             except RuntimeError as error:
@@ -393,8 +400,7 @@ def exercise(home, scratch):
         app.start()
         assert app.action("status")["instance"] == app.instance
         assert app.status()["tray_visible"]
-        checked(post_window(app.hwnd, 0x10, 0, 0))
-        until(lambda: app.status().get("panel_visible") is False, "hide to tray")
+        app.hide_to_tray()
         app.action("show")
         until(lambda: app.status().get("panel_visible"), "show from tray")
         print("PASS hide and reopen panel while tray remains active", flush=True)

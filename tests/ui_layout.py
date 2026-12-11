@@ -21,15 +21,35 @@ def main():
     import tkinter as tk
     from panel import MODES, Panel
 
+    user.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
+    user.SystemParametersInfoW.argtypes = (wintypes.UINT, wintypes.UINT, wintypes.LPVOID, wintypes.UINT)
+    work = wintypes.RECT()
+    assert user.SystemParametersInfoW(0x30, 0, ctypes.byref(work), 0), "SPI_GETWORKAREA"
+
+    def panel_frame(window):
+        rect = wintypes.RECT()
+        assert user.GetWindowRect(int(window.frame(), 16), ctypes.byref(rect))
+        return rect
+
+    def assert_corner(window):
+        rect = panel_frame(window)
+        margin = window.winfo_pixels("0.125i")
+        assert rect.left == max(work.left, work.right - margin - (rect.right - rect.left)), (rect.left, work.right)
+        assert rect.top == max(work.top, work.bottom - margin - (rect.bottom - rect.top)), (rect.top, work.bottom)
+
     phases = ("idle", "starting", "recording", "stopping", "discarding", "offline", "connection lost",
               "save delayed", "discard delayed", "stop unconfirmed", "error: No microphone samples")
     checks = 0
     for scale in (1.0, 1.25, 1.5, 2.0):
         window = tk.Tk()
         try:
+            window.withdraw()
             window.tk.call("tk", "scaling", (96 / 72) * scale)
             events = []
             panel = Panel(window, events.append, "app", ("F5", "F4"))
+            panel.show()
+            window.update()
+            assert_corner(window)
             state = dict(levels=(-12.0, -20.0), warning="", hotkeys=[], worker_pid=None,
                          elapsed=76, last_notice="", failed_count=0, modes=list(MODES),
                          apps=[{"id": "example.exe", "label": "Example Browser"}], app_id="example.exe",
@@ -43,6 +63,7 @@ def main():
                     state.update(phase=phase, mode=mode)
                     panel.update(state)
                     window.update()
+                    assert_corner(window)
                     ready = phase == "idle" or phase.startswith("error:")
                     assert str(panel.primary["state"]) == ("normal" if ready or phase in ("recording", "save delayed")
                                                            else "disabled")
@@ -108,6 +129,26 @@ def main():
             state.update(mode="mic", modes=["mic"], can_start=True)
             panel.update(state)
             assert tuple(panel.mode["values"]) == ("Microphone only",)
+            # A manual move survives a content resize. Reopening or starting the next
+            # recording restores the corner, including from both minimized and hidden states.
+            window.geometry("+32+48")
+            window.update()
+            state.update(last_notice="A wrapped notice. " * 10)
+            panel.update(state)
+            window.update()
+            moved = panel_frame(window)
+            assert (moved.left, moved.top) == (32, 48), (moved.left, moved.top)
+            for hide in (window.withdraw, window.iconify):
+                hide()
+                window.update()
+                state.update(phase="starting")
+                panel.update(state)
+                window.update()
+                assert window.state() == "normal" and window.winfo_ismapped()
+                assert_corner(window)
+                state.update(phase="idle")
+                panel.update(state)
+                window.update()
             print(f"{scale:.0%}: panel size {window.winfo_width()} x {window.winfo_height()}")
         finally:
             window.destroy()

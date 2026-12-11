@@ -1,10 +1,13 @@
 """Recording panel and notification-area controls."""
 
+import logging
 import tkinter as tk
 from tkinter import ttk
 
 from PIL import Image, ImageDraw, ImageTk
 import pystray
+
+from windows import dock_panel, user32
 
 
 INK = "#192a33"
@@ -22,16 +25,32 @@ SCOPE = {"app": "Other audible browser tabs may be included. Apps with the same 
          "mic": "Only sound reaching this microphone will be recorded."}
 
 
-def badge(color):
-    img = Image.new("RGBA", (64, 64))
-    pen = ImageDraw.Draw(img)
-    pen.rounded_rectangle((1, 1, 63, 63), 15, fill=INK)
-    pen.rounded_rectangle((23, 10, 37, 35), 7, fill=WHITE)
-    pen.arc((16, 19, 44, 44), 0, 180, fill=WHITE, width=4)
-    pen.line((30, 43, 30, 51), fill=WHITE, width=4)
-    pen.line((22, 51, 38, 51), fill=WHITE, width=4)
-    pen.ellipse((43, 8, 57, 22), fill=color)
-    return img
+ICON_COLORS = {"ready": "#66e6c1", "recording": "#ff756f", "busy": "#ffcd76", "attention": "#ffcd76"}
+
+
+def badge(status):
+    # One outlined speech bubble stays recognizable on light and dark taskbars.
+    # Oversized, distinct glyphs survive the shell's 16-pixel rendering.
+    image = Image.new("RGBA", (128, 128))
+    pen = ImageDraw.Draw(image)
+    color = ICON_COLORS[status]
+    pen.polygon([(23, 86), (23, 124), (67, 96)], fill=INK)
+    pen.rounded_rectangle((2, 5, 125, 104), radius=27, fill=INK)
+    pen.polygon([(30, 83), (30, 112), (66, 89)], fill=color)
+    pen.rounded_rectangle((8, 11, 119, 98), radius=21, fill=color)
+    if status == "ready":
+        for left, top, bottom in ((32, 41, 67), (57, 25, 83), (82, 34, 74)):
+            pen.rounded_rectangle((left, top, left + 13, bottom), radius=6, fill=INK)
+    elif status == "recording":
+        pen.ellipse((40, 31, 87, 78), fill=INK)
+    elif status == "busy":
+        pen.polygon([(39, 28), (88, 28), (88, 36), (70, 54), (88, 72),
+                     (88, 80), (39, 80), (39, 72), (57, 54), (39, 36)], fill=INK)
+        pen.polygon([(52, 36), (75, 36), (64, 47)], fill=color)
+    else:
+        pen.rounded_rectangle((56, 25, 71, 61), radius=6, fill=INK)
+        pen.ellipse((56, 69, 71, 84), fill=INK)
+    return image.resize((64, 64), Image.Resampling.LANCZOS)
 
 
 class Tray:
@@ -40,22 +59,39 @@ class Tray:
             def select(icon, menu_item):
                 events.put(action)
             return pystray.MenuItem(label, select, default=default)
-        self.icons = {color: badge(color) for color in (TEAL, RED, AMBER)}
+        self.icons = {status: badge(status) for status in ICON_COLORS}
         menu = pystray.Menu(
             item("Open recording panel", "show", True), item("Start / save recording", "toggle"),
             item("Discard recording", "discard"), pystray.Menu.SEPARATOR,
             item("Open recordings", "recordings"), item("Open transcripts", "transcripts"),
             item("Retry failed transcripts", "retry"), item("Reconnect recorder", "reconnect"),
             pystray.Menu.SEPARATOR, item("Quit CallCapture", "quit"))
-        self.icon = pystray.Icon("CallCapture.Windows", self.icons[AMBER], "CallCapture", menu)
-        self.status = None
+        self.icon = pystray.Icon("CallCapture.Windows", self.icons["busy"], "CallCapture", menu)
+        self.status = "busy"
         self.icon.run_detached()
 
-    def update(self, title, color):
-        if self.status != (title, color):
-            self.icon.icon = self.icons[color]
-            self.icon.title = f"CallCapture · {title}"
-            self.status = title, color
+    def update(self, title, state):
+        phase = state["phase"]
+        if phase == "recording":
+            status = "recording"
+        elif phase in ("booting", "starting", "stopping", "discarding", "closing"):
+            status = "busy"
+        elif phase != "idle" or not state["can_start"]:
+            status = "attention"
+        elif state["worker_pid"]:
+            status = "busy"
+            title += " · Transcribing"
+        elif state["failed_count"]:
+            status = "attention"
+            title += " · Check transcripts"
+        else:
+            status = "ready"
+        if status != self.status:
+            self.icon.icon = self.icons[status]
+            self.status = status
+        tooltip = f"CallCapture · {title}"
+        if self.icon.title != tooltip:
+            self.icon.title = tooltip
 
     def close(self):
         self.icon.stop()
@@ -111,7 +147,7 @@ class Panel:
         root.title("CallCapture for Windows")
         root.resizable(False, False)
         root.configure(background=PAPER)
-        self.logo = ImageTk.PhotoImage(badge(TEAL))
+        self.logo = ImageTk.PhotoImage(badge("ready"))
         root.iconphoto(True, self.logo)
         root.option_add("*Font", ("Segoe UI", 10))
         style = ttk.Style(root)
@@ -221,9 +257,33 @@ class Panel:
         self.render_key = None
         self.checking = False
         self.pinned = False
+        self.docked_at = None
+        root.bind("<Configure>", self.on_configure, add="+")
 
-    def show(self):
-        self.root.deiconify()
+    def place(self, previous=None):
+        try:
+            self.docked_at = dock_panel(int(self.root.frame(), 16), self.root.winfo_pixels("0.125i"), previous)
+        except OSError:
+            self.docked_at = None
+            logging.getLogger("callcapture").exception("Could not position the recording panel")
+
+    def on_configure(self, event):
+        if event.widget is self.root and self.docked_at is not None and self.root.state() == "normal":
+            self.place(self.docked_at)
+
+    def show(self, *, activate=True):
+        self.docked_at = None
+        self.root.update_idletasks()
+        minimized = self.root.state() == "iconic"
+        if not minimized:
+            self.place()
+        if activate:
+            self.root.deiconify()
+        else:
+            # SW_SHOWNOACTIVATE restores a hidden or minimized recorder without taking typing focus.
+            user32.ShowWindow(int(self.root.frame(), 16), 4)
+        if minimized:
+            self.place()
 
     def update(self, state):
         phase = state["phase"]
@@ -311,7 +371,7 @@ class Panel:
         if self.pinned != live:
             self.root.attributes("-topmost", live)
             if live:
-                self.show()
+                self.show(activate=False)
             self.pinned = live
         minutes, seconds = divmod(state["elapsed"], 60)
         self.clock.configure(text=f"{minutes:02d}:{seconds:02d}")

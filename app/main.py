@@ -322,9 +322,9 @@ class Controller:
             if not self.recorder.quitting and not self.done:
                 self.archive.tick(self.recorder.phase in ("idle", "offline") or self.recorder.phase.startswith("error:"))
             state = self.state()
-            title, color = self.panel.update(state)
+            title, _ = self.panel.update(state)
             if self.tray:
-                self.tray.update(title, color)
+                self.tray.update(title, state)
             if now >= self.next_heartbeat or state != self.last_state:
                 write_json(self.home / "ui-status.json", {**state, "heartbeat": time.time()})
                 self.last_state = state
@@ -398,6 +398,7 @@ def main():
         log.addHandler(handler)
         import tkinter as tk
         window = tk.Tk()
+        window.withdraw()  # Let Panel.show position the initial window before it becomes visible.
         app = None
         try:
             app = Controller(window, home, data, args)
