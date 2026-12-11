@@ -5,6 +5,7 @@ from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
 import hashlib
+from importlib.metadata import distributions
 import json
 import os
 from pathlib import Path
@@ -47,11 +48,8 @@ def verified_obs_archive(source=None):
 
 
 def unused_obs_member(name):
-    # Windows application audio uses win-wasapi. OBS Browser renders web pages.
-    name = name.lower()
-    if name.startswith("core/obs-browser/"):
-        return not any(word in name for word in ("license", "notice", "copying", "copyright", "credits"))
-    return name.endswith(".pdb")
+    # Every built-in OBS module is required for startup, including OBS Browser.
+    return name.lower().endswith(".pdb")
 
 
 def extract_obs(archive, destination):
@@ -68,6 +66,42 @@ def checked_file(root, name):
     if path.resolve() != path or not path.is_relative_to(root):
         raise ValueError(f"Package file has a redirected path: {name!r}")
     return path
+
+
+def compression_targets(home, obs_members):
+    """Select installed dependencies by vendor archive and wheel records, never by walking user data."""
+    minimum = 256 * 1024
+    names = ["obs/" + entry.filename for entry in obs_members
+             if entry.file_size >= minimum and not unused_obs_member(entry.filename)]
+    site = "venv/Lib/site-packages/"
+    for distribution in distributions(path=[str(home / site)]):
+        for item in distribution.files or ():
+            if ((item.size or 0) >= minimum and item.suffix.lower() in (".dll", ".pyd", ".onnx", ".exe")
+                    and not item.is_absolute() and ".." not in item.parts):
+                names.append(site + str(item))
+    names.extend("model/" + name for name in ("model.bin", "tokenizer.json", "config.json", "vocabulary.txt"))
+    paths = (checked_file(home, name) for name in names)
+    return sorted({path for path in paths if path.is_file()})
+
+
+def compact_dependencies(paths, progress=print):
+    """Ask Windows to store these read-only files compressed. Other filesystems can use normal files."""
+    program = Path(os.environ["SystemRoot"]) / "System32/compact.exe"
+    available = True
+    # Keep each command well inside the Windows command-line length limit.
+    for offset in range(0, len(paths), 12):
+        try:
+            result = subprocess.run([program, "/C", "/Q", "/I", "/EXE:LZX", *paths[offset:offset + 12]],
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                    creationflags=subprocess.CREATE_NO_WINDOW)
+        except OSError:
+            available = False
+            break
+        if result.returncode:
+            available = False
+    if not available:
+        progress("Windows could not compress some application files. They remain usable at their normal size.")
+    return available
 
 
 def read_bundle():
@@ -163,6 +197,7 @@ def install(home, add_shortcut, obs_archive, progress=print):
         obs.mkdir()
         with verified_obs_archive(obs_archive) as archive:
             extract_obs(archive, obs)
+            obs_members = archive.infolist()
         if not (obs / "bin/64bit/obs64.exe").is_file():
             raise RuntimeError("The official OBS program is missing.")
         (obs / ".callcapture-owned").write_text("CallCapture portable OBS v1\n", encoding="utf-8")
@@ -176,6 +211,8 @@ def install(home, add_shortcut, obs_archive, progress=print):
         progress("Installing the verified English speech model for offline transcription…")
         subprocess.run([str(python), "-I", str(home / "app/install_model.py"),
                         "--destination", str(home / "model")], **run)
+        progress("Reducing the installed size of the recorder and offline transcription engine…")
+        compact_dependencies(compression_targets(home, obs_members), progress)
         state = {"product": "CallCapture for Windows", "schema": 1, "home": str(home), "shortcut": add_shortcut}
         (home / MARKER).write_text(json.dumps(state), encoding="utf-8")
         if add_shortcut:

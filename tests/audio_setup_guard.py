@@ -60,9 +60,9 @@ class SetupGuards(unittest.TestCase):
     def test_install_extracts_capture_plugins_and_licenses_from_verified_obs(self):
         source = self.root / 'obs.zip'
         required = ('bin/64bit/obs64.exe', 'core/win-wasapi/win-wasapi.dll',
-                    'data/obs-studio/license/gplv2.txt', 'core/obs-browser/NOTICE.txt')
-        unused = ('bin/64bit/obs64.pdb', 'core/obs-browser/libcef.dll',
-                  'core/obs-browser/locales/en-US.pak')
+                    'data/obs-studio/license/gplv2.txt', 'core/obs-browser/NOTICE.txt',
+                    'core/obs-browser/libcef.dll', 'core/obs-browser/locales/en-US.pak')
+        unused = ('bin/64bit/obs64.pdb', 'core/obs-browser/obs-browser.pdb')
         with zipfile.ZipFile(source, 'w') as archive:
             for name in required + unused:
                 archive.writestr(name, b'fixture')
@@ -76,6 +76,32 @@ class SetupGuards(unittest.TestCase):
                 setup.extract_obs(archive, destination)
         self.assertEqual({path.relative_to(destination).as_posix()
                           for path in destination.rglob('*') if path.is_file()}, set(required))
+
+    def test_compression_targets_exclude_archives_and_unowned_binaries(self):
+        site = self.home / 'venv/Lib/site-packages'
+        metadata = site / 'example-1.dist-info'
+        metadata.mkdir(parents=True)
+        (metadata / 'METADATA').write_text('Name: example\nVersion: 1\n')
+        (metadata / 'RECORD').write_text('kept.dll,,270000\n../../../outside.dll,,270001\n')
+        source = self.root / 'obs.zip'
+        with zipfile.ZipFile(source, 'w') as archive:
+            archive.writestr('core/obs-browser/libcef.dll', bytes(270000))
+            archive.writestr('bin/64bit/obs.pdb', bytes(270000))
+            archive.extractall(self.home / 'obs')
+            for file in ('venv/Lib/site-packages/kept.dll', 'venv/Lib/site-packages/other.dll',
+                         'outside.dll', 'model/model.bin', 'model/notes.txt', 'Recordings/Call.mkv',
+                         'Transcripts/Call.txt', 'SoundCheck/Playback.wav', 'obs/config/plugin/custom.dll'):
+                target = self.home / file
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(b'fixture')
+            targets = setup.compression_targets(self.home, archive.infolist())
+        self.assertEqual(set(targets), {self.home / 'obs/core/obs-browser/libcef.dll',
+                                        self.home / 'model/model.bin', site / 'kept.dll'})
+        notes = []
+        with patch.object(setup.subprocess, 'run', side_effect=OSError('compression unavailable')):
+            self.assertFalse(setup.compact_dependencies(targets, notes.append))
+        self.assertTrue(notes)
+        self.assertEqual((self.home / 'model/model.bin').read_bytes(), b'fixture')
 
     def test_missing_marker_and_damaged_package_are_rejected(self):
         self.package()

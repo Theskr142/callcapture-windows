@@ -63,8 +63,8 @@ def launched(args, cwd, desktop):
 
 
 @contextmanager
-def workspace():
-    scratch = tempfile.TemporaryDirectory(prefix="CallCapture-browser-picker-")
+def workspace(prefix="CallCapture-browser-picker-"):
+    scratch = tempfile.TemporaryDirectory(prefix=prefix)
     try:
         yield Path(scratch.name).resolve()
     finally:

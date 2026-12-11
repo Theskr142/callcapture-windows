@@ -13,17 +13,16 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 import uuid
 
-from browser_picker import launched
+from browser_picker import launched, workspace
 from capture_smoke import tone
 from package_e2e import checked, close_desktop, create_desktop, until, wait
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from capture import backend
-from setup_callcapture import extract_obs, verified_obs_archive
+from setup_callcapture import compact_dependencies, compression_targets, extract_obs, verified_obs_archive
 
 
 # Instrument the isolated OBS scripting module before loading the shipped
@@ -96,12 +95,12 @@ class Window {
 
 
 def exercise(archive):
-    with tempfile.TemporaryDirectory(prefix="CallCapture-hook-") as folder:
-        root = Path(folder).resolve()
+    with workspace(prefix="CallCapture-hook-") as root:
         selected, decoy = test_programs(root)
         obs_root, recordings, control = root / "obs", root / "Recordings", root / "Control"
         with verified_obs_archive(archive) as bundle:
             extract_obs(bundle, obs_root)
+            compact_dependencies(compression_targets(root, bundle.infolist()))
         (obs_root / ".callcapture-owned").write_text("CallCapture portable OBS v1")
         backend.prepare(obs_root, root, recordings)
         tone(root / "mic.wav", 621)

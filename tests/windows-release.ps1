@@ -26,14 +26,8 @@ if ($TestStartMenu) { $options += '--shortcut' }
 if ($ObsArchive) { $options += @('--obs-archive', (Resolve-Path -LiteralPath $ObsArchive).Path) }
 & $Python -I (Join-Path $bundle 'setup_callcapture.py') install --yes --home $appHome @options
 Check-Native 'Fresh packaged installation'
-$componentBytes = @{}
-foreach ($name in @('obs', 'model', 'venv')) {
-    $files = Get-ChildItem -LiteralPath (Join-Path $appHome $name) -File -Recurse -Force
-    $componentBytes[$name] = ($files | Measure-Object -Property Length -Sum).Sum
-    Write-Host "$name installed bytes: $($componentBytes[$name])"
-}
-# The pinned recorder is about 115 MiB. A full OBS extraction exceeds 548 MiB.
-if ($componentBytes['obs'] -gt 200MB) { throw 'OBS installation exceeds the compact recorder size budget' }
+& $Python (Join-Path $repo 'tests\installed_size.py') $appHome
+Check-Native 'Installed size and filesystem compression'
 if ($TestStartMenu) {
     $shortcutPath = Join-Path ([Environment]::GetFolderPath('Programs')) 'CallCapture for Windows.lnk'
     $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcutPath)

@@ -14,7 +14,7 @@ Allow at least 2 GiB for the private runtime, model and recordings. To reuse the
 
 | Check | What is verified |
 | --- | --- |
-| Installed size | Setup verifies the pinned OBS ZIP and extracts the recording components and license files. The package test reports installed bytes for OBS, the Python environment and the speech model and fails if OBS exceeds 200 MiB. |
+| Installed size | Setup verifies the pinned OBS ZIP. The package test checks that both the embedded browser and Windows audio capture modules are present, reports the logical size of the installed dependencies, and checks that the OBS file contents total less than 490 MiB. On volumes that pass a Windows compression probe, it verifies the installed browser library occupies fewer bytes on disk. |
 | Windows source discovery | A new GUI application appears in the real OBS source picker. Its executable can be selected and disappears when the application closes. No microphone is opened during discovery. |
 | Idle audio | With the panel open, hidden and reopened, changing capture modes leaves the inputs off. The test also checks that sound checks and calls release the inputs when they finish. |
 | App and computer-audio modes | Generated speech on each input goes through OBS, recording and local transcription. The verifier compares the known waveforms against the mix, correct track and opposite track. It checks the MKV labels, selected mode or executable, recognized words and their timestamps. |
