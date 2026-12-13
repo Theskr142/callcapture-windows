@@ -260,7 +260,8 @@ class Panel:
         footer.pack(fill="x")
         self.more = ttk.Menubutton(footer, text="More")
         menu = tk.Menu(self.more, tearoff=False)
-        for title, action in (("Open recordings", "recordings"), ("Open transcripts", "transcripts"),
+        for title, action in (("Preferences and updates…", "options"), ("Setup guide…", "guide"),
+                              ("Open recordings", "recordings"), ("Open transcripts", "transcripts"),
                               ("Review interrupted recordings…", "review-interrupted"),
                               ("Retry transcripts", "retry"), ("Reconnect recorder", "reconnect"),
                               ("Quit CallCapture", "quit")):

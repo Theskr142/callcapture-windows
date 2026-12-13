@@ -47,12 +47,16 @@ if ($TestStartMenu) {
 $installedPython = Join-Path $appHome 'venv\Scripts\python.exe'
 & $installedPython -I -m pip check
 Check-Native 'Installed dependencies'
+& $Python -I (Join-Path $repo 'tests\upgrades.py') $bundle $appHome
+Check-Native 'Packaged update, rollback, settings and archive preservation'
 & $installedPython (Join-Path $repo 'tests\ui_controller.py')
 Check-Native 'Controller, receipt and source health regressions'
 & $installedPython (Join-Path $repo 'tests\archive_review.py')
 Check-Native 'Interrupted call review and failed transcript reconciliation'
 & $installedPython (Join-Path $repo 'tests\library_checks.py')
 Check-Native 'Call history, transcript search and playback'
+& $installedPython (Join-Path $repo 'tests\preferences.py')
+Check-Native 'Isolated sign-in links and shortcut changes'
 & $installedPython (Join-Path $repo 'tests\ui_layout.py')
 Check-Native 'Panel layout, selectors and sound check controls'
 $keyOptions = @()

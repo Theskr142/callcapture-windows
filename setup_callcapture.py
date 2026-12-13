@@ -25,6 +25,10 @@ BUNDLE = Path(__file__).resolve().parent
 OBS_URL = "https://github.com/obsproject/obs-studio/releases/download/33.0.1/OBS-Studio-33.0.1-Windows-x64.zip"
 OBS_SHA = "0d9436451c2d772b33428e3fdae9776f071895c335de17283176306fb72651d3"
 MARKER = ".callcapture-install.json"
+MANIFEST = "package-files.json"
+MAINTENANCE = ".callcapture-maintenance"
+RUNTIMES = ("obs", "venv")
+MODEL_FILES = ("model/model.bin", "model/config.json", "model/tokenizer.json", "model/vocabulary.txt")
 
 
 def digest(path):
@@ -171,6 +175,30 @@ def prerequisites():
         raise RuntimeError("Install the Microsoft Visual C++ x64 Redistributable from the link in README.md, then run setup again.")
 
 
+def install_runtime(home, obs_archive, progress):
+    progress("Installing a dedicated copy of OBS Studio 33.0.1…")
+    obs = home / "obs"
+    obs.mkdir()
+    with verified_obs_archive(obs_archive) as archive:
+        extract_obs(archive, obs)
+        obs_members = archive.infolist()
+    if not (obs / "bin/64bit/obs64.exe").is_file():
+        raise RuntimeError("The official OBS program is missing.")
+    (obs / ".callcapture-owned").write_text("CallCapture portable OBS v1\n", encoding="utf-8")
+    progress("Creating the private Python environment and verifying dependency downloads…")
+    run = dict(check=True, creationflags=subprocess.CREATE_NO_WINDOW)
+    subprocess.run([sys.executable, "-I", "-m", "venv", str(home / "venv")], **run)
+    python = home / "venv/Scripts/python.exe"
+    subprocess.run([str(python), "-I", "-m", "pip", "--isolated", "--disable-pip-version-check",
+                    "install", "--no-cache-dir", "--index-url", "https://pypi.org/simple", "--only-binary=:all:",
+                    "--require-hashes", "-r", str(home / "requirements-win-x64.txt")], **run)
+    progress("Installing the verified English speech model for offline transcription…")
+    subprocess.run([str(python), "-I", str(home / "app/install_model.py"),
+                    "--destination", str(home / "model")], **run)
+    progress("Reducing the installed size of the recorder and offline transcription engine…")
+    compact_dependencies(compression_targets(home, obs_members), progress)
+
+
 def install(home, add_shortcut, obs_archive, progress=print):
     prerequisites()
     payload = read_bundle()
@@ -192,27 +220,7 @@ def install(home, add_shortcut, obs_archive, progress=print):
             dest = checked_file(home, name)
             dest.parent.mkdir(parents=True, exist_ok=True)
             shutil.copyfile(BUNDLE / name, dest)
-        progress("Installing a dedicated copy of OBS Studio 33.0.1…")
-        obs = home / "obs"
-        obs.mkdir()
-        with verified_obs_archive(obs_archive) as archive:
-            extract_obs(archive, obs)
-            obs_members = archive.infolist()
-        if not (obs / "bin/64bit/obs64.exe").is_file():
-            raise RuntimeError("The official OBS program is missing.")
-        (obs / ".callcapture-owned").write_text("CallCapture portable OBS v1\n", encoding="utf-8")
-        progress("Creating the private Python environment and verifying dependency downloads…")
-        run = dict(check=True, creationflags=subprocess.CREATE_NO_WINDOW)
-        subprocess.run([sys.executable, "-I", "-m", "venv", str(home / "venv")], **run)
-        python = home / "venv/Scripts/python.exe"
-        subprocess.run([str(python), "-I", "-m", "pip", "--isolated", "--disable-pip-version-check",
-                        "install", "--no-cache-dir", "--index-url", "https://pypi.org/simple", "--only-binary=:all:",
-                        "--require-hashes", "-r", str(home / "requirements-win-x64.txt")], **run)
-        progress("Installing the verified English speech model for offline transcription…")
-        subprocess.run([str(python), "-I", str(home / "app/install_model.py"),
-                        "--destination", str(home / "model")], **run)
-        progress("Reducing the installed size of the recorder and offline transcription engine…")
-        compact_dependencies(compression_targets(home, obs_members), progress)
+        install_runtime(home, obs_archive, progress)
         state = {"product": "CallCapture for Windows", "schema": 1, "home": str(home), "shortcut": add_shortcut}
         (home / MARKER).write_text(json.dumps(state), encoding="utf-8")
         if add_shortcut:
@@ -244,14 +252,20 @@ def mutex(home, component):
         kernel.CloseHandle(handle)
 
 
-def remove(home):
+@contextmanager
+def maintenance_lock(home):
     if home.is_junction() or home.is_symlink():
-        raise ValueError("Open Uninstall.cmd in the original installation folder.")
+        raise ValueError("Select the original installation folder, without a junction or symlink.")
     home = home.resolve()
     with mutex(home, "Removing.") as removing, mutex(home, "") as panel, mutex(home, "Worker.") as worker:
         if removing or panel or worker:
             raise RuntimeError("Quit CallCapture and let any active worker or removal finish, then retry.")
-        return remove_files(home)
+        yield home
+
+
+def remove(home):
+    with maintenance_lock(home) as locked:
+        return remove_files(locked)
 
 
 def require_obs_closed(home):
@@ -276,27 +290,275 @@ def require_obs_closed(home):
         raise RuntimeError("Could not check whether this installation's OBS is running.")
 
 
-def remove_files(home):
-    marker = home / MARKER
+def installed_state(home):
+    marker = checked_file(home, MARKER)
     if not marker.is_file():
         raise ValueError("This folder does not contain a completed CallCapture installation.")
     state = json.loads(marker.read_text("utf-8"))
     if (state.get("product"), state.get("schema"), state.get("home")) != ("CallCapture for Windows", 1, str(home)):
         raise ValueError("The installation marker does not match this folder.")
     require_obs_closed(home)
-    package_files = json.loads((home / "package-files.json").read_text("utf-8"))
-    owned_files = [checked_file(home, name) for name in package_files]
     for name in ("obs", "venv", "model", "Control", "SoundCheck", "requests", "logs", "app", "capture"):
         if (home / name).resolve() != home / name:
             raise ValueError(f"The {name} folder was redirected. Restore the original installation layout.")
-    if state["shortcut"]:
-        shortcut(home, False)
-    for name in ("obs", "venv", "model", "Control"):
-        child = home / name
-        if child.is_dir() and not child.is_junction() and not child.is_symlink():
-            shutil.rmtree(child)
-    for path in owned_files:
-        path.unlink(missing_ok=True)
+    return state
+
+
+def require_deletable(path):
+    """Ask for Windows DELETE access without changing the file."""
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.CreateFileW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                   wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE)
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    handle = kernel.CreateFileW(str(path), 0x10000, 7, None, 3, 0, None)
+    if handle == wintypes.HANDLE(-1).value:
+        raise PermissionError(f"Close any program using {path.name}, then retry setup.")
+    kernel.CloseHandle(handle)
+
+
+def remove_startup(home):
+    # Older installations did not offer a startup shortcut.
+    if not (BUNDLE / "app/windows.py").is_file():
+        return
+    sys.path.insert(0, str(BUNDLE / "app"))
+    try:
+        import windows
+        if hasattr(windows, "startup_enabled") and windows.startup_enabled(home):
+            windows.set_startup(home, None, False)
+    finally:
+        sys.path.pop(0)
+
+
+def maintenance_root(home, *, create):
+    root = checked_file(home, MAINTENANCE)
+    owner = checked_file(root, "owner")
+    if root.exists():
+        if not owner.is_file() or owner.read_text("utf-8") != str(home):
+            raise ValueError("Unrecognized CallCapture maintenance directory. Check its contents.")
+    elif create:
+        root.mkdir()
+        owner.write_text(str(home), encoding="utf-8")
+    return root
+
+
+def discard_backup(folder):
+    # Move a completed record out of the recovery path atomically. A locked
+    # leftover must never be mistaken for an interrupted update on next launch.
+    root = folder.parent
+    with tempfile.TemporaryDirectory(dir=root, ignore_cleanup_errors=True) as retired:
+        folder.replace(Path(retired) / "old")
+    # Older uninstallers have no concept of this directory after rollback.
+    if list(root.iterdir()) == [root / "owner"]:
+        (root / "owner").unlink()
+        root.rmdir()
+
+
+def replace_file(source, target):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=target.parent, delete=False) as temp:
+        pending = Path(temp.name)
+    try:
+        shutil.copyfile(source, pending)
+        pending.replace(target)
+    finally:
+        pending.unlink(missing_ok=True)
+
+
+def package_target(home, name):
+    # A package manifest may only replace program files. Preferences, indexes,
+    # archive locations and other user-created files are never update targets.
+    path = checked_file(home, name)
+    if path.parent in (home / "app", home / "capture"):
+        return path
+    if name in (MANIFEST, "Setup.cmd", "Start CallCapture.cmd", "Uninstall.cmd", "setup_callcapture.py",
+                "requirements-win-x64.txt", "README.md", "THIRD-PARTY.md", "LICENSE"):
+        return path
+    raise ValueError(f"Unexpected installer target: {name}")
+
+
+def save_previous(home, folder, names, rebuild):
+    # Publish the recovery record before replacing the first program file.
+    files = {}
+    for name in sorted(names):
+        target = checked_file(home, name) if name in MODEL_FILES else package_target(home, name)
+        files[name] = None
+        if target.exists():
+            require_deletable(target)
+            copy = checked_file(folder, name)
+            copy.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copyfile(target, copy)
+            files[name] = digest(copy)
+    record = {"home": str(home), "files": files, "runtime": {}}
+    if rebuild:
+        record["runtime"] = {name: (home / name).is_dir() for name in RUNTIMES}
+    (folder / "backup.json").write_text(json.dumps(record), encoding="utf-8")
+
+
+def restore_previous(home, folder, *, pending=None):
+    record = json.loads(checked_file(folder, "backup.json").read_text("utf-8"))
+    if record["home"] != str(home) or not set(record["runtime"]).issubset(RUNTIMES):
+        raise ValueError("The rollback copy belongs to a different installation.")
+    targets = {}
+    for name, expected in record["files"].items():
+        target = checked_file(home, name) if name in MODEL_FILES else package_target(home, name)
+        if expected is not None and digest(checked_file(folder, name)) != expected:
+            raise ValueError(f"Damaged rollback file: {name}")
+        if target.is_file():
+            require_deletable(target)
+        targets[name] = target
+    if pending is not None:
+        # A damaged previous copy must not block subsequent repair or update.
+        folder.replace(pending)
+        folder = pending
+    for name, existed in record["runtime"].items():
+        backup = checked_file(folder, name)
+        # An absent backup can mean setup stopped before this rename, or
+        # recovery already restored this directory before being interrupted.
+        if existed and not backup.exists():
+            continue
+        current = checked_file(home, name)
+        if current.is_dir():
+            shutil.rmtree(current)
+        if existed:
+            backup.replace(current)
+    for name, target in targets.items():
+        if record["files"][name] is None:
+            target.unlink(missing_ok=True)
+        else:
+            replace_file(folder / name, target)
+
+
+def verify_runtime(home):
+    python = checked_file(home, "venv/Scripts/python.exe")
+    for name in ("obs/bin/64bit/obs64.exe", "obs/.callcapture-owned", "venv/Scripts/pythonw.exe", *MODEL_FILES):
+        if not checked_file(home, name).is_file():
+            raise ValueError(f"Missing {name}. Choose Repair in Setup.")
+    # Isolated mode excludes the current directory, user packages and PYTHONPATH.
+    probe = """
+import av, numpy, tkinter, pystray, PIL, faster_whisper, sys
+from pathlib import Path
+sys.path.insert(0, sys.argv[1])
+import install_model
+for name, expected in install_model.FILES.items():
+    if not install_model.verify(Path(sys.argv[2]) / name, expected):
+        sys.exit("Damaged model file: " + name)
+"""
+    try:
+        subprocess.run([str(python), "-I", "-B", "-c", probe, str(home / "app"), str(home / "model")],
+                       check=True, creationflags=subprocess.CREATE_NO_WINDOW, timeout=90)
+    except (OSError, subprocess.SubprocessError) as error:
+        raise RuntimeError("The Python runtime or speech model needs repair. Choose Repair in Setup.") from error
+
+
+def maintain(home, operation, obs_archive=None, progress=print):
+    with maintenance_lock(home) as home:
+        installed_state(home)
+        root = maintenance_root(home, create=False)
+        pending = checked_file(root, "pending")
+        previous = checked_file(root, "previous")
+        if pending.exists():
+            progress("Recovering an interrupted setup…")
+            restore_previous(home, pending)
+            discard_backup(pending)
+            progress("Recovered the previous installation. Run setup again to make any further changes.")
+            return
+        if operation == "rollback":
+            if not previous.exists():
+                raise ValueError("No previous version is available.")
+            progress("Restoring the previous version…")
+            restore_previous(home, previous, pending=pending)
+            discard_backup(pending)
+            return
+
+        prerequisites()
+        payload = set(read_bundle())
+        manifest_hash = digest(BUNDLE / MANIFEST)
+        expected = json.loads((BUNDLE / MANIFEST).read_text("utf-8"))
+        if not {"app/main.py", "setup_callcapture.py", "requirements-win-x64.txt"}.issubset(expected):
+            raise ValueError("Extract the complete release ZIP and run Setup again.")
+        manifest = checked_file(home, MANIFEST)
+        try:
+            old = json.loads(manifest.read_text("utf-8"))
+            if not isinstance(old, dict):
+                raise ValueError("Invalid installation manifest.")
+        except (FileNotFoundError, ValueError):
+            if operation != "repair":
+                raise ValueError("The installation manifest needs repair. Choose Repair from a fresh release ZIP.")
+            old = {name: None for name in expected}
+        for name in payload - set(old) - {MANIFEST}:
+            if package_target(home, name).exists():
+                raise ValueError(f"An unrelated file occupies the update location: {name}")
+        if operation == "update":
+            for name, existing_hash in old.items():
+                existing = package_target(home, name)
+                if not existing.is_file() or digest(existing) != existing_hash:
+                    raise ValueError(f"The installed {name} has changed. Choose Repair in Setup.")
+            if old == expected:
+                verify_runtime(home)
+                progress("This release is already installed.")
+                return
+        # A new dependency lock or OBS pin requires a new private runtime.
+        previous_setup = checked_file(home, "setup_callcapture.py")
+        old_setup = previous_setup.read_text("utf-8", errors="replace") if previous_setup.is_file() else ""
+        changed_pins = (old.get("requirements-win-x64.txt") != digest(BUNDLE / "requirements-win-x64.txt")
+                        or f'OBS_SHA = "{OBS_SHA}"' not in old_setup)
+        rebuild = operation == "repair" or changed_pins
+        if rebuild and shutil.disk_usage(home).free < 2 * 1024**3:
+            raise ValueError("Repair needs at least 2 GiB of free space.")
+        if rebuild and Path(sys.executable).resolve().is_relative_to(home):
+            raise ValueError("Start Setup.cmd with the system Python to repair this installation.")
+        names = set(old) | payload
+        if rebuild:
+            names.update(MODEL_FILES)
+        progress("Verifying the release and saving a rollback copy…")
+        maintenance_root(home, create=True)
+        with tempfile.TemporaryDirectory(dir=root) as scratch:
+            stage = Path(scratch)
+            save_previous(home, stage, names, rebuild)
+            stage.replace(pending)
+        try:
+            for name in sorted(payload):
+                target = package_target(home, name)
+                if BUNDLE != home:
+                    replace_file(BUNDLE / name, target)
+                if digest(target) != expected.get(name, manifest_hash):
+                    raise ValueError(f"Could not verify installed file {name}.")
+            for name in set(old) - payload:
+                package_target(home, name).unlink(missing_ok=True)
+            if rebuild:
+                for name in RUNTIMES:
+                    runtime = checked_file(home, name)
+                    if runtime.is_dir():
+                        runtime.replace(pending / name)
+                install_runtime(home, obs_archive, progress)
+            progress("Checking the recorder and transcription dependencies…")
+            verify_runtime(home)
+        except BaseException:
+            progress("Setup stopped. Restoring the previous installation…")
+            restore_previous(home, pending)
+            discard_backup(pending)
+            raise
+        if operation == "repair" and not changed_pins and old == json.loads(manifest.read_text("utf-8")):
+            # Clean repairs do not replace the last known working version.
+            discard_backup(pending)
+        else:
+            if previous.exists():
+                discard_backup(previous)
+            pending.replace(previous)
+
+
+def remove_files(home):
+    state = installed_state(home)
+    marker = home / MARKER
+    package_files = json.loads(checked_file(home, MANIFEST).read_text("utf-8"))
+    owned_files = [checked_file(home, name) for name in package_files]
+    maintenance = maintenance_root(home, create=False)
+    # Check file sharing before dismantling the app. A running log viewer can
+    # otherwise strand a partial install without its removal entry point.
+    for path in [*owned_files, marker, home / MANIFEST, *(home / "logs").glob("*.log*")]:
+        if path.is_file():
+            require_deletable(path)
     checks = home / "SoundCheck"
     if checks.is_dir():
         for path in checks.iterdir():
@@ -306,7 +568,7 @@ def remove_files(home):
                 path.unlink()
         if not any(checks.iterdir()):
             checks.rmdir()
-    for name in ("preferences.json", "ui-status.json", "capture-session.json", "active.json",
+    for name in ("preferences.json", "retention.json", "ui-status.json", "capture-session.json", "active.json",
                  "logs/worker.log", "logs/application.log", "logs/application.log.1", "logs/application.log.2"):
         checked_file(home, name).unlink(missing_ok=True)
     inbox = home / "requests"
@@ -323,10 +585,28 @@ def remove_files(home):
     for folder in (inbox, home / "logs"):
         if folder.is_dir() and not any(folder.iterdir()):
             folder.rmdir()
+    if state["shortcut"]:
+        shortcut(home, False)
+    remove_startup(home)
     for folder in ("app", "capture"):
         cache = home / folder / "__pycache__"
         if cache.is_dir() and not cache.is_junction() and not cache.is_symlink():
             shutil.rmtree(cache)
+    for name in ("obs", "venv", "model", "Control"):
+        child = home / name
+        if child.is_dir():
+            shutil.rmtree(child)
+    if maintenance.exists():
+        shutil.rmtree(maintenance)
+    # Keep shell integration and the removal entry points until last.
+    last = [home / name for name in ("app/windows.py", "setup_callcapture.py", "Uninstall.cmd")]
+    for path in owned_files:
+        if path not in last:
+            path.unlink(missing_ok=True)
+    for path in last:
+        if path in owned_files:
+            path.unlink(missing_ok=True)
+    for folder in ("app", "capture"):
         try:
             (home / folder).rmdir()
         except OSError:
@@ -341,13 +621,25 @@ def remove_files(home):
     return True
 
 
-def gui(home, removing):
+def launch_installed(home):
+    args = [str(home / "venv/Scripts/pythonw.exe"), str(home / "app/main.py"), "--home", str(home)]
+    session = checked_file(home, "capture-session.json")
+    if session.exists():
+        saved = json.loads(session.read_text("utf-8"))
+        recordings = Path(saved["recordings"])
+        if saved.get("fixtures") or not recordings.is_absolute() or recordings.name != "Recordings":
+            raise ValueError("Use the original shortcut to reopen this customized installation.")
+        args.extend(["--data", str(recordings.parent)])
+    subprocess.Popen(args, cwd=home)
+
+
+def gui(home, operation):
     import tkinter as tk
     from tkinter import messagebox, ttk
     root = tk.Tk()
     root.title("CallCapture for Windows")
     root.resizable(False, False)
-    if removing:
+    if operation == "remove":
         root.withdraw()
         if messagebox.askyesno("Remove CallCapture", f"Remove the app, its OBS copy and its model?\n\n{home}\n\nYour recordings and transcripts are kept.", parent=root):
             try:
@@ -360,66 +652,120 @@ def gui(home, removing):
         return 0
     body = ttk.Frame(root, padding=25)
     body.pack()
-    ttk.Label(body, text="Set up CallCapture for Windows", font=("Segoe UI", 17, "bold")).pack(anchor="w")
-    ttk.Label(body, text="Record with permission. Get a timestamped transcript on this PC.", padding=(0,5,0,15)).pack(anchor="w")
-    ttk.Label(body, text=f"Install for this user in\n{home}\n\nSetup downloads OBS Studio, Python packages and an English speech model.\nAllow at least 2 GiB free for setup. Recording and transcription work offline afterward.", justify="left").pack(anchor="w")
+    existing = (home / MARKER).is_file()
+    interrupted = existing and (home / MAINTENANCE / "pending").exists()
+    actions = {"install": "Download and install", "update": "Update", "repair": "Repair", "rollback": "Roll back"}
+    if interrupted:
+        actions["rollback"] = "Recover installation"
+        options = ["rollback"]
+    elif existing:
+        options = ["repair"] if home == BUNDLE else ["update", "repair"]
+        if (home / MAINTENANCE / "previous").exists():
+            options.append("rollback")
+    else:
+        options = ["install"]
+    if operation in options:
+        options.remove(operation)
+        options.insert(0, operation)
+    title = "Manage CallCapture for Windows" if existing else "Set up CallCapture for Windows"
+    ttk.Label(body, text=title, font=("Segoe UI", 17, "bold")).pack(anchor="w")
+    if interrupted:
+        description = "Setup was interrupted. Recover the previous installation, then run Setup again."
+    elif existing:
+        description = ("Quit CallCapture before continuing. Setup keeps your settings, shortcuts and archive.\n\n"
+                       "Update installs the extracted release. Repair also reinstalls OBS and Python packages "
+                       "and checks the speech model. Allow 2 GiB free for repair.")
+        if "rollback" in options:
+            description += "\n\nRoll back restores the previous version."
+    else:
+        description = ("Setup downloads OBS Studio, Python packages and an English speech model. "
+                       "Allow at least 2 GiB free for setup. Recording and transcription work offline afterward.")
+    ttk.Label(body, text=f"{home}\n\n{description}", justify="left", wraplength=485, padding=(0,10,0,12)).pack(anchor="w")
     integrated = tk.BooleanVar(value=True)
     checkbox = ttk.Checkbutton(body, text="Add a Start menu shortcut", variable=integrated)
-    checkbox.pack(anchor="w", pady=12)
-    status = tk.StringVar(value="Ready to install")
+    if not existing:
+        checkbox.pack(anchor="w", pady=12)
+    status = tk.StringVar(value="")
     label = ttk.Label(body, textvariable=status, wraplength=480)
     label.pack(anchor="w", pady=5)
     messages = queue.Queue()
+    buttons = []
+    def finish(text, command):
+        for button in buttons:
+            button.pack_forget()
+        buttons[0].configure(text=text, state="normal", command=command)
+        buttons[0].pack(side="right")
+        root.protocol("WM_DELETE_WINDOW", root.destroy)
+
     def poll():
         while not messages.empty():
             action, value = messages.get_nowait()
             if action == "done":
-                status.set("Installation complete.")
-                button.configure(text="Open CallCapture", state="normal", command=launch)
-                root.protocol("WM_DELETE_WINDOW", root.destroy)
+                status.set("Recovery complete. Run Setup again to update." if interrupted else "Setup complete.")
+                finish("Open CallCapture", launch)
                 return
             if action == "error":
                 status.set("Setup stopped")
                 messagebox.showerror("Setup stopped", value, parent=root)
-                button.configure(text="Close", state="normal", command=root.destroy)
-                root.protocol("WM_DELETE_WINDOW", root.destroy)
+                finish("Close", root.destroy)
                 return
             status.set(value)
         root.after(180, poll)
     def launch():
-        subprocess.Popen([str(home / "venv/Scripts/pythonw.exe"), str(home / "app/main.py"), "--home", str(home)], cwd=home)
+        try:
+            launch_installed(home)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            messagebox.showerror("Could not open CallCapture", str(error), parent=root)
+            return
         root.destroy()
-    def begin():
+    def begin(choice):
         add = integrated.get()
         checkbox.configure(state="disabled")
-        button.configure(state="disabled")
+        for button in buttons:
+            button.configure(state="disabled")
+        status.set("Checking the installation…")
         root.protocol("WM_DELETE_WINDOW", lambda: messagebox.showinfo("Setup", "Please let setup finish.", parent=root))
         def run():
             try:
-                install(home, add, None, lambda line: messages.put(("progress", line)))
+                def progress(line):
+                    messages.put(("progress", line))
+                if choice == "install":
+                    install(home, add, None, progress)
+                else:
+                    maintain(home, choice, progress=progress)
                 messages.put(("done", ""))
             except Exception as error:
                 messages.put(("error", str(error)))
         threading.Thread(target=run, daemon=False).start()
         poll()
-    button = ttk.Button(body, text="Download and install", command=begin)
-    button.pack(anchor="e", pady=(12,0))
+    controls = ttk.Frame(body)
+    controls.pack(fill="x", pady=(12, 0))
+    for choice in options:
+        button = ttk.Button(controls, text=actions[choice], command=lambda action=choice: begin(action))
+        button.pack(side="right", padx=(8, 0))
+        buttons.append(button)
     root.mainloop()
     return 0
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("operation", choices=["install", "remove"], nargs="?", default="install")
-    parser.add_argument("--home", type=Path, default=Path(os.environ["LOCALAPPDATA"]) / "CallCapture for Windows")
+    parser.add_argument("operation", choices=["install", "update", "repair", "rollback", "remove"],
+                        nargs="?", default="install")
+    default_home = BUNDLE if (BUNDLE / MARKER).is_file() else Path(os.environ["LOCALAPPDATA"]) / "CallCapture for Windows"
+    parser.add_argument("--home", type=Path, default=default_home)
     parser.add_argument("--yes", action="store_true", help="Run the specified operation without an interactive dialog")
     parser.add_argument("--shortcut", action="store_true", help="Create a Start menu shortcut during a command-line installation")
     parser.add_argument("--obs-archive", type=Path, help="Use an existing official archive with the pinned SHA-256")
     args = parser.parse_args()
+    if args.home.is_junction() or args.home.is_symlink():
+        parser.error("Select the original installation folder, without a junction or symlink.")
     if not args.yes:
-        return gui(args.home.resolve(), args.operation == "remove")
+        return gui(args.home.resolve(), args.operation)
     if args.operation == "remove":
         remove(args.home)
+    elif args.operation in ("update", "repair", "rollback"):
+        maintain(args.home, args.operation, args.obs_archive)
     else:
         install(args.home, args.shortcut, args.obs_archive)
     return 0

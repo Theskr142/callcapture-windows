@@ -71,7 +71,10 @@ class Controller:
         self.earlier_discards = set()
         self.closing_discards = None
         self.reported_warning = ""
-        self.keys = options.hotkeys or ("F5", "F4")
+        try:
+            self.keys = options.hotkeys or parse_hotkeys(str(self.settings.get("keys", "F5,F4")))
+        except ValueError:
+            self.keys = ("F5", "F4")
         self.hotkeys = None
         self.no_hotkeys = options.no_hotkeys
         self.explicit_keys = bool(options.hotkeys) or options.no_hotkeys
@@ -93,6 +96,8 @@ class Controller:
         if not options.no_hotkeys and (options.hotkeys or self.settings.get("hotkeys") is True):
             self.set_hotkeys(True)
         self.panel.show()
+        if not self.settings_path.exists() and not fixtures and not self.explicit_keys:
+            self.window.after(200, lambda: self.ui_action("guide"))
         self.window.after(50, self.begin)
 
     def begin(self):
@@ -129,6 +134,27 @@ class Controller:
                 except OSError:
                     log.warning("Windows could not show the notification")
         self.last_notice = text
+
+    def save_options(self, changes):
+        self.require_idle()
+        previous = self.keys
+        chosen = parse_hotkeys(changes["keys"]) if "keys" in changes else previous
+        switch = chosen != previous and not self.explicit_keys
+        enabled = bool(self.hotkeys)
+        try:
+            if switch:
+                self.keys = chosen
+                self.set_hotkeys(enabled)
+                if enabled and not self.hotkeys:
+                    raise ValueError(self.last_notice)
+            write_json(self.settings_path, {**self.settings, **changes})
+        except (ValueError, RuntimeError, OSError):
+            if switch:
+                self.keys = previous
+                self.set_hotkeys(enabled)
+            raise
+        self.settings.update(changes)
+        self.panel.toggle_keys.configure(text=f"Global shortcuts: {self.keys[0]} start/save, {self.keys[1]} discard")
 
     def ui_action(self, action):
         try:
@@ -277,6 +303,12 @@ class Controller:
             if not self.explicit_keys:
                 self.settings["hotkeys"] = bool(self.hotkeys)
                 write_json(self.settings_path, self.settings)
+        elif action in ("options", "guide"):
+            from options import show_options, show_guide
+            if action == "guide":
+                show_guide(self)
+            else:
+                show_options(self)
         elif action == "history":
             from history import History
             if self.history is None:

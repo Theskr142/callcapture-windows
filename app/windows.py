@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 import threading
 from uuid import UUID
 
@@ -234,6 +235,66 @@ def known_folder(folder_id):
 def documents():
     # FOLDERID_Documents also follows a user-selected or redirected Documents folder.
     return known_folder("FDD39AD0-238F-46AF-ADB4-6C85480369C7")
+
+
+def _startup(home, data=None, operation="query"):
+    """Manage only shortcuts whose target, icon and launch arguments belong to this install."""
+    directory = known_folder("B97D20BB-F46A-4C97-BA10-5E3608430854")
+    link = directory / "CallCapture for Windows.lnk"
+    legacy = directory / "CallCapture.lnk"
+    if operation != "enable" and not (link.exists() or legacy.exists()):
+        return False
+    script = r"""
+    $ErrorActionPreference='Stop'
+    $shell=New-Object -ComObject WScript.Shell
+    $target=Join-Path $env:CC_APP 'venv\Scripts\pythonw.exe'
+    $icon=(Join-Path $env:CC_APP 'app\CallCapture.ico')+',0'
+    $base='"'+(Join-Path $env:CC_APP 'app\main.py')+'" --home "'+$env:CC_APP+'"'
+    $found=$false
+    foreach ($p in @($env:CC_LINK,$env:CC_LEGACY)) {
+        if (!(Test-Path -LiteralPath $p -PathType Leaf)) { continue }
+        $s=$shell.CreateShortcut($p)
+        if ($s.TargetPath -ne $target -or $s.IconLocation -ne $icon -or
+            $s.Arguments -notmatch ('^'+[regex]::Escape($base)+'( --data "[^"]+")?$')) { continue }
+        $found=$true
+        if ($env:CC_OP -eq 'disable') { Remove-Item -LiteralPath $p }
+    }
+    if ($found) { Write-Output 'owned' }
+    elseif ($env:CC_OP -eq 'enable') {
+        $s=$shell.CreateShortcut($env:CC_STAGE)
+        $s.TargetPath=$target
+        $s.Arguments=$base+' --data "'+$env:CC_DATA+'"'
+        $s.WorkingDirectory=$env:CC_APP
+        $s.IconLocation=$icon
+        $s.Save()
+    }
+    """
+    env = dict(os.environ, CC_APP=str(home), CC_DATA=str(data), CC_LINK=str(link),
+               CC_LEGACY=str(legacy), CC_OP=operation)
+    with tempfile.TemporaryDirectory(prefix="CallCapture-") as temp:
+        stage = Path(temp) / link.name
+        env["CC_STAGE"] = str(stage)
+        try:
+            result = subprocess.run([str(Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"),
+                                     "-NoProfile", "-NonInteractive", "-Command", script],
+                                    env=env, capture_output=True, check=True, timeout=10,
+                                    creationflags=subprocess.CREATE_NO_WINDOW)
+            if stage.exists():
+                set_shortcut_identity(stage)
+                # On Windows rename refuses to overwrite an unrelated shortcut.
+                stage.rename(link)
+                return True
+            return result.stdout.strip() == b"owned"
+        except (OSError, subprocess.SubprocessError) as error:
+            raise OSError("Unable to manage the sign-in shortcut. Check your Windows Startup folder.") from error
+
+
+def startup_enabled(home):
+    return _startup(home)
+
+
+def set_startup(home, data, enabled):
+    _startup(home, data, "enable" if enabled else "disable")
 
 
 def delete_when_closed(path):

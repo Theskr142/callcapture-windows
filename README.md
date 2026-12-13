@@ -2,20 +2,22 @@
 
 Choose a microphone and a running call app, record both sides on separate tracks, and save a timestamped English transcript on your PC. A ten-second sound check lets you hear your choices before recording. You can also capture computer playback or use the microphone alone.
 
-[Download CallCapture 0.4.0 for Windows x64](https://github.com/Theskr142/callcapture-windows/releases/download/v0.4.0/CallCapture-for-Windows-0.4.0-x64.zip) · [SHA-256 checksum](https://github.com/Theskr142/callcapture-windows/releases/download/v0.4.0/CallCapture-for-Windows-0.4.0-x64.zip.sha256)
+[Download CallCapture 0.4.1 for Windows x64](https://github.com/Theskr142/callcapture-windows/releases/download/v0.4.1/CallCapture-for-Windows-0.4.1-x64.zip) · [SHA-256 checksum](https://github.com/Theskr142/callcapture-windows/releases/download/v0.4.1/CallCapture-for-Windows-0.4.1-x64.zip.sha256)
 
 ## Install
 
 1. Use **Windows 11 x64** or **Windows 10 x64 22H2**, a Direct3D 11-capable graphics adapter, a working Windows audio input and at least 2 GiB of free space for setup. Leave additional space for calls. Install **64-bit Python 3.12** with Tcl/Tk, pip and the Windows launcher. Keep that Python installation available. If setup reports a missing Visual C++ runtime, install the Microsoft x64 redistributable. [Python for Windows](https://www.python.org/downloads/windows/) · [Microsoft Visual C++ x64 runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe)
-2. Download the Windows x64 ZIP and its matching SHA-256 file above. In PowerShell, run `Get-FileHash .\CallCapture-for-Windows-0.4.0-x64.zip` and compare its hash with the checksum file. Use **Extract All**.
+2. Download the Windows x64 ZIP and its matching SHA-256 file above. In PowerShell, run `Get-FileHash .\CallCapture-for-Windows-0.4.1-x64.zip` and compare its hash with the checksum file. Use **Extract All**.
 3. Open the extracted folder and double-click **Setup.cmd**. Choose whether you want a Start menu shortcut, then select **Download and install**. Setup fetches a dedicated portable OBS Studio, hash-checked Python packages and an English speech model. The per-user install goes in `%LOCALAPPDATA%\CallCapture for Windows`. The release is unsigned.
 4. Select **Open CallCapture**. For later sessions use the Start menu shortcut or **Start CallCapture.cmd** in the installed folder. The compact recorder opens in the bottom-right corner of your primary display. The panel shows the timer, recording controls and two volume meters. The meters light up during a recording or sound check. **Settings** opens the source pickers, sound check, and shortcuts. **Done** returns to the small panel. Starting a call brings the compact recorder back to the corner. Closing the panel hides it in the tray.
 
 Setup saves space by leaving out OBS developer debugging files and using Windows file compression for large app dependencies on supported drives. Windows reads these files directly when you record or transcribe. The app includes the same offline speech model, browser components and audio capture plugins. Your recordings and transcripts stay in their original formats. In Explorer, **Size on disk** shows the storage actually used.
 
-If Windows shuts down during setup and the next attempt reports an existing destination, inspect the installation folder, move the incomplete folder aside and run setup again. Setup always uses a new destination.
+### Update, repair or roll back
 
-To upgrade a standard installation, finish the active call and let transcription finish. Quit CallCapture, run the old installation's **Uninstall.cmd**, then run **Setup.cmd** from the new ZIP. Saved recordings and transcripts stay in the Documents archive. Select your microphone, call source, and shortcut preference again after setup.
+Use **Settings > More > Preferences and updates > About** to see your version and check GitHub on demand. There is no automatic update. Download, verify and extract the new release. Finish your call, wait for transcription and quit CallCapture. Run **Setup.cmd** from the extracted folder and choose **Update**. Keep your settings, archive and existing shortcuts. **Repair** also reinstalls private dependencies. **Roll back** restores the previous version when available. If maintenance was interrupted, choose **Recover installation** and then rerun Setup.
+
+The first-run guide is also available under **Settings > More > Setup guide**. To change the two global function keys or opt into launching at Windows sign-in, use **Preferences and updates > General**. Enable global shortcuts in the recorder's Settings. A failed change to active shortcuts restores the previous keys when available. The controls below use the default keys.
 
 ## Record a call
 

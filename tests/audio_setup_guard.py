@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import zipfile
 
 
@@ -19,6 +19,9 @@ SOURCE = Path(__file__).resolve().parents[1] / 'setup_callcapture.py'
 spec = importlib.util.spec_from_file_location('callcapture_setup', SOURCE)
 setup = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(setup)
+updates_spec = importlib.util.spec_from_file_location('updates', SOURCE.parent / 'app' / 'updates.py')
+updates = importlib.util.module_from_spec(updates_spec)
+updates_spec.loader.exec_module(updates)
 
 
 class SetupGuards(unittest.TestCase):
@@ -173,6 +176,171 @@ class SetupGuards(unittest.TestCase):
         (self.home / 'requests').mkdir()
         setup.remove(self.home)
         self.assertFalse(self.home.exists(), 'The default install destination would still be occupied after removal.')
+
+    def release(self, root, version):
+        files = {'app/main.py': version, 'setup_callcapture.py': f'OBS_SHA = "{setup.OBS_SHA}"',
+                 'requirements-win-x64.txt': 'fixed pins', 'Uninstall.cmd': 'uninstall'}
+        if version == 'new':
+            files['app/new.py'] = 'new module'
+        for name, content in files.items():
+            dest = root / name
+            dest.parent.mkdir(parents=True, exist_ok=True)
+            dest.write_text(content, encoding='utf-8')
+        manifest = {name: setup.digest(root / name) for name in files}
+        (root / setup.MANIFEST).write_text(json.dumps(manifest), encoding='utf-8')
+
+    def prepare_update(self):
+        self.installation()
+        self.release(self.home, 'old')
+        self.release(self.bundle, 'new')
+        self.enterContext(patch.object(setup, 'require_obs_closed'))
+        self.probe = self.enterContext(patch.object(setup, 'verify_runtime'))
+        self.rebuild = self.enterContext(patch.object(setup, 'install_runtime'))
+        self.settings = self.home / 'preferences.json'
+        self.settings.write_text('{"mode":"mic","hotkeys":true}', encoding='utf-8')
+
+    def test_update_and_manual_rollback_preserve_user_files_and_settings(self):
+        self.prepare_update()
+        media = self.root / 'chosen archive' / 'Recordings' / '2026-01-01' / 'sample.mkv'
+        media.parent.mkdir(parents=True)
+        media.write_bytes(b'synthetic')
+        session = self.home / 'capture-session.json'
+        session.write_text(json.dumps({'recordings': str(media.parents[1])}), encoding='utf-8')
+        settings = self.settings.read_bytes()
+        setup.maintain(self.home, 'update')
+        self.assertEqual((self.home / 'app/main.py').read_text(), 'new')
+        self.assertEqual(self.settings.read_bytes(), settings)
+        self.rebuild.assert_not_called()
+        # Running Setup twice must not erase the last known-good version.
+        setup.maintain(self.home, 'update')
+        with patch.object(setup.subprocess, 'Popen') as launch:
+            setup.launch_installed(self.home)
+            self.assertEqual(launch.call_args.args[0][-2:], ['--data', str(media.parents[2])])
+        setup.maintain(self.home, 'rollback')
+        self.assertEqual((self.home / 'app/main.py').read_text(), 'old')
+        self.assertFalse((self.home / 'app/new.py').exists())
+        self.assertEqual(self.settings.read_bytes(), settings)
+        self.assertEqual(media.read_bytes(), b'synthetic')
+
+    def test_failed_update_restores_old_payload_and_manifest(self):
+        self.prepare_update()
+        before = (self.home / setup.MANIFEST).read_bytes()
+        self.probe.side_effect = RuntimeError('failed runtime test')
+        with self.assertRaisesRegex(RuntimeError, 'failed runtime test'):
+            setup.maintain(self.home, 'update')
+        self.assertEqual((self.home / 'app/main.py').read_text(), 'old')
+        self.assertFalse((self.home / 'app/new.py').exists())
+        self.assertEqual((self.home / setup.MANIFEST).read_bytes(), before)
+
+    def test_repair_restores_runtime_on_midway_failure(self):
+        self.prepare_update()
+        original = self.home / 'venv' / 'old'
+        original.touch()
+        def failed_repair(home, *_):
+            (home / 'venv').mkdir()
+            (home / 'venv' / 'new').touch()
+            raise OSError('simulated download failure')
+        self.rebuild.side_effect = failed_repair
+        with self.assertRaisesRegex(OSError, 'simulated download failure'):
+            setup.maintain(self.home, 'repair')
+        self.assertTrue(original.is_file())
+        self.assertFalse((self.home / 'venv' / 'new').exists())
+        self.assertTrue((self.home / 'obs').is_dir())
+
+    def test_repair_retains_prior_version_and_optional_models(self):
+        self.prepare_update()
+        optional = self.home / 'model/base/model.bin'
+        optional.parent.mkdir()
+        optional.write_bytes(b'optional model')
+        policy = self.home / 'retention.json'
+        policy.write_bytes(b'{}')
+        def rebuild(home, *_):
+            for folder in setup.RUNTIMES:
+                (home / folder).mkdir()
+        self.rebuild.side_effect = rebuild
+        setup.maintain(self.home, 'update')
+        (self.home / 'app/main.py').write_text('damaged', encoding='utf-8')
+        setup.maintain(self.home, 'repair')
+        self.assertEqual((self.home / 'app/main.py').read_text(), 'new')
+        self.rebuild.assert_called_once()
+        setup.maintain(self.home, 'rollback')
+        self.assertEqual((self.home / 'app/main.py').read_text(), 'old')
+        self.assertEqual(optional.read_bytes(), b'optional model')
+        self.assertEqual(policy.read_bytes(), b'{}')
+        self.assertFalse((self.home / setup.MAINTENANCE).exists())
+
+    def test_corrupt_previous_copy_cannot_break_the_active_install(self):
+        self.prepare_update()
+        setup.maintain(self.home, 'update')
+        root = self.home / setup.MAINTENANCE
+        (root / 'previous/app/main.py').write_text('damaged', encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'Damaged rollback'):
+            setup.maintain(self.home, 'rollback')
+        self.assertEqual((self.home / 'app/main.py').read_text(), 'new')
+        self.assertFalse((root / 'pending').exists())
+
+    def test_interrupted_update_is_recovered_before_retrying(self):
+        self.prepare_update()
+        folder = setup.maintenance_root(self.home, create=True) / 'pending'
+        folder.mkdir()
+        setup.save_previous(self.home, folder, {'app/main.py'}, False)
+        (self.home / 'app/main.py').write_text('interrupted', encoding='utf-8')
+        setup.maintain(self.home, 'update')
+        self.assertEqual((self.home / 'app/main.py').read_text(), 'old')
+        self.assertFalse(folder.exists())
+
+    def test_active_app_and_changed_payload_block_update(self):
+        self.prepare_update()
+        with setup.mutex(self.home, ''):
+            with self.assertRaises(RuntimeError):
+                setup.maintain(self.home, 'update')
+        (self.bundle / 'app/main.py').write_text('damaged', encoding='utf-8')
+        with self.assertRaisesRegex(ValueError, 'incomplete or damaged'):
+            setup.maintain(self.home, 'update')
+        self.assertEqual((self.home / 'app/main.py').read_text(), 'old')
+
+    def test_locked_log_prevents_partial_uninstall_and_allows_retry(self):
+        self.prepare_update()
+        log = self.home / 'logs/application.log'
+        log.parent.mkdir()
+        with log.open('w') as opened:
+            opened.write('synthetic')
+            with self.assertRaises(PermissionError):
+                setup.remove(self.home)
+            self.assertTrue((self.home / 'Uninstall.cmd').is_file())
+            self.assertTrue((self.home / 'app/main.py').is_file())
+            self.assertTrue((self.home / 'venv').is_dir())
+            self.assertTrue(self.settings.is_file())
+        (self.home / 'example.py').unlink()
+        self.assertTrue(setup.remove(self.home))
+
+    def test_redirected_install_and_backup_are_rejected(self):
+        from _winapi import CreateJunction
+        self.prepare_update()
+        other = self.root / 'elsewhere'
+        other.mkdir()
+        alias = self.root / 'alias'
+        CreateJunction(str(self.home), str(alias))
+        with self.assertRaises(ValueError):
+            setup.maintain(alias, 'update')
+        CreateJunction(str(other), str(self.home / setup.MAINTENANCE))
+        with self.assertRaises(ValueError):
+            setup.maintain(self.home, 'update')
+        with self.assertRaises(ValueError):
+            setup.remove(self.home)
+        self.assertTrue((self.home / 'app/main.py').exists())
+        self.assertFalse(list(other.iterdir()))
+
+    def test_update_check_accepts_only_stable_release_tags(self):
+        response = Mock()
+        with patch.object(updates, 'urlopen') as request:
+            request.return_value.__enter__.return_value = response
+            response.read.return_value = b'{"tag_name":"v0.10.1"}'
+            self.assertGreater(updates.version_parts(updates.latest_version()), updates.version_parts('0.9.2'))
+            for value in (b'{"tag_name":"v1.0.0","prerelease":true}', b'{"tag_name":"v0.1.0/ad"}'):
+                response.read.return_value = value
+                with self.assertRaises(ValueError):
+                    updates.latest_version()
 
 
 if __name__ == '__main__':
