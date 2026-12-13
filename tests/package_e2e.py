@@ -427,6 +427,7 @@ def exercise_live_picker(app):
     # This check only enumerates windows. Keep its selected microphone synthetic as well.
     (app.home / "preferences.json").write_text(json.dumps({
         "mode": "app", "microphone_id": "unavailable-qa-microphone", "app_id": "",
+        "track_labels": True, "vocabulary": "telephone, microphone",
     }), encoding="utf-8")
     app.start(fixtures=False)
     app.hide_to_tray()
@@ -680,6 +681,9 @@ def exercise(home, scratch, hotkeys=("F5", "F4")):
                 print("PASS interrupted an active transcription and restarted the packaged app", flush=True)
             until(target.is_file, "complete " + mode + " transcript", 240)
             verify(media, source, target, mode)
+            transcript = target.read_text(encoding="utf-8")
+            assert "[Mic] " in transcript and ("[Call audio] " in transcript) == (mode != "mic")
+            print("PASS local transcript track labels in", mode, flush=True)
         original = {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in data.rglob("*") if p.is_file()}
         app.press(1)
         app.phase("recording")

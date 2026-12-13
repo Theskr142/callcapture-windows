@@ -4,6 +4,8 @@ import ctypes
 from ctypes import wintypes
 from pathlib import Path
 import sys
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 import uuid
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
@@ -21,6 +23,7 @@ def main():
     import tkinter as tk
     from tkinter import font, ttk
     from panel import MODES, Panel
+    from options import show_options, show_guide
 
     user.GetWindowRect.argtypes = (wintypes.HWND, ctypes.POINTER(wintypes.RECT))
     user.SystemParametersInfoW.argtypes = (wintypes.UINT, wintypes.UINT, wintypes.LPVOID, wintypes.UINT)
@@ -61,6 +64,28 @@ def main():
             window.update()
             assert_corner(window)
             assert not panel.expanded and not panel.settings_frame.winfo_ismapped()
+            fake_home = Path(__file__).parent / "synthetic preferences"
+            app = SimpleNamespace(home=fake_home, window=window, panel=panel, keys=("F5", "F4"),
+                                  settings={}, explicit_keys=False, save_options=Mock(),
+                                  recorder=SimpleNamespace(phase="idle"),
+                                  archive=SimpleNamespace(recordings=fake_home.parent / "Recordings",
+                                                          failed_count=0, worker=None))
+            show_guide(app)
+            window.update()
+            assert_fits(app.guide)
+            app.guide.destroy()
+            with patch("options.startup_enabled", return_value=False):
+                show_options(app)
+            window.update()
+            body = app.options.winfo_children()[0]
+            tabs, buttons = body.winfo_children()
+            for tab in tabs.tabs():
+                tabs.select(tab)
+                window.update()
+                assert_fits(app.options)
+            buttons.winfo_children()[0].invoke()
+            app.save_options.assert_called_once()
+            assert app.save_options.call_args.args[0]["language"] == "en"
             state = dict(levels=(-12.0, -20.0), warning="", hotkeys=[], worker_pid=None,
                          elapsed=76, last_notice="", failed_count=0, modes=list(MODES),
                          apps=[{"id": "example.exe", "label": "Example Browser"}], app_id="example.exe",

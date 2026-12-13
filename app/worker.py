@@ -5,9 +5,11 @@ from contextlib import contextmanager
 import ctypes
 from ctypes import wintypes
 import hashlib
+import json
 import os
 from pathlib import Path
 import sys
+from tempfile import NamedTemporaryFile
 
 # These apply before importing the ML libraries, including in a fresh user profile.
 os.environ['HF_HUB_OFFLINE'] = '1'
@@ -169,10 +171,20 @@ def audio_blocks(source, track):
         yield offset / RATE, np.concatenate(pieces)
 
 
-def transcribe(source, model_dir, mode, app_name=None):
-    for name in MODEL_FILES:
-        if not (model_dir / name).is_file():
-            raise ValueError(f'Missing local model file {name}. Follow the model repair command in README.md.')
+def transcribe(source, model_dir, mode, app_name=None, settings=None):
+    from speech import LANGUAGES, validate, verified_base
+    prefs = validate({} if settings is None else settings)
+    language = prefs['language']
+    labels = prefs['track_labels']
+    engine = 'small.en' if language == 'en' else 'base'
+    if language == 'en':
+        for name in MODEL_FILES:
+            if not (model_dir / name).is_file():
+                raise ValueError(f'Missing local model file {name}. Follow the model repair command in README.md.')
+    else:
+        model_dir = model_dir / 'base'
+        if not verified_base(model_dir):
+            raise ValueError('Install or repair the multilingual model in Settings, then retry.')
     duration = duration_of(source)
     call_label = {'browser': 'Firefox', 'system': 'computer audio', 'app': app_name or 'selected app'}.get(mode)
     inputs = [(1, 'microphone')]
@@ -181,28 +193,69 @@ def transcribe(source, model_dir, mode, app_name=None):
     quiet = [label for track, label in inputs if not has_signal(source, track, duration)]
     mode_name = 'Microphone + ' + call_label if call_label else 'Microphone only'
     lines = [f'Recording: {source.name}', f'Audio mode: {mode_name}',
-             'Engine: faster-whisper small.en (English, CPU)',
+             f'Engine: faster-whisper {engine} ({LANGUAGES[language]}, CPU)',
              'Machine transcript. Check important names, numbers and dates against the audio.']
+    if labels:
+        lines.append('Track labels identify audio inputs. Several people may share an input.')
     if quiet:
         lines.append('Track check: little or no signal on ' + ' and '.join(quiet) + '.')
     lines.append('')
     from faster_whisper import WhisperModel
     model = WhisperModel(str(model_dir), device='cpu', compute_type='int8',
                          cpu_threads=min(os.cpu_count() or 2, 6), num_workers=1, local_files_only=True)
-    count = 0
-    for offset, block in audio_blocks(source, 1 if mode == 'mic' else 0):
-        segments, _ = model.transcribe(block, language='en', vad_filter=True, word_timestamps=True,
-                                       condition_on_previous_text=False, beam_size=5)
-        for segment in segments:
-            words = segment.text.strip()
-            if words:
-                start = min(duration, offset + segment.start)
-                end = min(duration, offset + segment.end)
-                lines.append(f'[{timestamp(start)} to {timestamp(end)}] {words}')
-                count += 1
-    if not count:
+    tracks = [1] if mode == 'mic' else [1, 2] if labels else [0]
+    entries = []
+    for track in tracks:
+        prefix = ('[Mic] ' if track == 1 else '[Call audio] ') if labels else ''
+        for offset, block in audio_blocks(source, track):
+            segments, _ = model.transcribe(
+                block, language=None if language == 'auto' else language,
+                hotwords=prefs['vocabulary'] or None, vad_filter=True, word_timestamps=True,
+                condition_on_previous_text=False, beam_size=5)
+            for segment in segments:
+                words = segment.text.strip()
+                if words:
+                    start = min(duration, max(offset, offset + segment.start))
+                    end = min(duration, max(start, offset + segment.end))
+                    entries.append((start, end, prefix + words))
+    # Merge overlapping utterances without changing either track's MKV clock.
+    for start, end, words in sorted(entries, key=lambda item: item[0]):
+        lines.append(f'[{timestamp(start)} to {timestamp(end)}] {words}')
+    if not entries:
         lines.append('[No speech detected]')
     return '\n'.join(lines) + '\n'
+
+
+def read_settings(path):
+    if path is None:
+        return {}
+    try:
+        with path.open(encoding='utf-8-sig') as stream:
+            settings = json.load(stream)
+    except FileNotFoundError:
+        return {}  # Preferences need not exist on first run.
+    if not isinstance(settings, dict):
+        raise ValueError('Invalid transcription settings.')
+    return settings
+
+
+def publish_text(output, text):
+    with NamedTemporaryFile(mode='w', encoding='utf-8', newline='\n', dir=output.parent,
+                            prefix=output.name + '.', suffix='.partial', delete=False) as stream:
+        partial = Path(stream.name)
+        try:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        except Exception:
+            stream.close()
+            partial.unlink(missing_ok=True)
+            raise
+    try:
+        # Windows rename declines to replace a transcript restored during inference.
+        partial.rename(output)
+    finally:
+        partial.unlink(missing_ok=True)
 
 
 def main():
@@ -212,6 +265,7 @@ def main():
     parser.add_argument('--model', type=Path, required=True)
     parser.add_argument('--mode', choices=('browser', 'app', 'system', 'mic'), required=True)
     parser.add_argument('--app-name', help='Application selected when the call was recorded')
+    parser.add_argument('--speech-settings', type=Path, help='Local preferences file, read once per job')
     args = parser.parse_args()
     output = args.output.resolve()
     if args.input.suffix.lower() != '.mkv' or output.suffix.lower() != '.txt':
@@ -222,13 +276,9 @@ def main():
         with output_lock(output):
             if output.is_file():
                 return 0
-            text = transcribe(args.input, args.model.resolve(), args.mode, args.app_name)
-            partial = output.with_suffix('.txt.partial')
-            with partial.open('w', encoding='utf-8', newline='\n') as stream:
-                stream.write(text)
-                stream.flush()
-                os.fsync(stream.fileno())
-            os.replace(partial, output)
+            text = transcribe(args.input, args.model.resolve(), args.mode, args.app_name,
+                              settings=read_settings(args.speech_settings))
+            publish_text(output, text)
     except Busy:
         return 75
     except (OSError, RuntimeError, ValueError) as exc:

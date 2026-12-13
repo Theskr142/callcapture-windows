@@ -1,9 +1,11 @@
 """Guided first use and user-controlled Windows preferences."""
 
+from concurrent.futures import ThreadPoolExecutor
 import tkinter as tk
 from tkinter import messagebox, ttk
 
 from updates import check_for_updates
+from speech import LANGUAGES, multilingual_ready, model_path, validate
 from version import VERSION
 from windows import startup_enabled, set_startup
 
@@ -50,6 +52,74 @@ def show_guide(app):
     ttk.Button(buttons, text="Later", command=lambda: finish(False)).pack(side="left")
 
 
+def speech_tab(tabs, app):
+    page = ttk.Frame(tabs, padding=16)
+    tabs.add(page, text="Transcription")
+    try:
+        prefs = validate(app.settings)
+    except ValueError:
+        prefs = validate({})
+    labels = tk.BooleanVar(page, value=prefs["track_labels"])
+    ttk.Checkbutton(page, text="Label microphone and call audio separately", variable=labels).pack(anchor="w")
+    ttk.Label(page, text="Uses each track separately and can take longer. Labels identify inputs, "
+              "not individual people.", wraplength="4i").pack(anchor="w", pady=(3, 10))
+    ttk.Label(page, text="Vocabulary hints  ·  up to 400 characters").pack(anchor="w")
+    hints = tk.Text(page, width=38, height=3, font=("Segoe UI", 10), wrap="word", undo=True)
+    hints.pack(fill="x", pady=5)
+    hints.insert("1.0", prefs["vocabulary"])
+    ttk.Label(page, text="Examples include names, brands and technical terms.").pack(anchor="w")
+    ttk.Label(page, text="Spoken language").pack(anchor="w", pady=(14, 0))
+    language = ttk.Combobox(page, values=list(LANGUAGES.values()), state="readonly")
+    language.set(LANGUAGES[prefs["language"]])
+    language.pack(fill="x", pady=5)
+    ttk.Label(page, text="English uses small.en. Other languages and automatic detection use "
+              "the optional multilingual base model. Audio stays on your PC.", wraplength="4i").pack(anchor="w")
+    status = tk.StringVar(page)
+
+    def update_status():
+        ready = multilingual_ready(app.home)
+        status.set("Multilingual model installed" if ready else "Optional download · 148 MB")
+        download.configure(text="Verify or repair" if ready else "Download model", state="normal")
+
+    def monitor():
+        if not app.model_download.done():
+            status.set("Installing multilingual model…")
+            download.configure(state="disabled")
+            page.after(400, monitor)
+            return
+        update_status()
+        if app.model_download.exception():
+            status.set("Download failed. Check your connection and disk space.")
+
+    def install():
+        from install_model import install as fetch_model
+        if not messagebox.askokcancel("Multilingual model", "Download and verify the SYSTRAN Whisper base "
+                                      "model from Hugging Face? Allow 148 MB of free space.", parent=page):
+            return
+        with_download = getattr(app, "model_download", None)
+        if with_download is None or with_download.done():
+            pool = ThreadPoolExecutor(max_workers=1)
+            app.model_download = pool.submit(fetch_model, model_path(app.home, "auto"), multilingual=True)
+            pool.shutdown(wait=False)
+        monitor()
+
+    download = ttk.Button(page, command=install)
+    download.pack(anchor="w", pady=(8, 4))
+    ttk.Label(page, textvariable=status, wraplength="4i").pack(anchor="w")
+    update_status()
+    if getattr(app, "model_download", None) and not app.model_download.done():
+        monitor()
+
+    def changes():
+        result = validate(dict(language=list(LANGUAGES)[language.current()], track_labels=labels.get(),
+                               vocabulary=hints.get("1.0", "end-1c")))
+        if result["language"] != "en" and not multilingual_ready(app.home):
+            raise ValueError("Download the multilingual model before using this language.")
+        return result
+
+    return changes
+
+
 def show_options(app):
     dialog = _window(app, "options", "CallCapture preferences")
     if dialog is None:
@@ -80,6 +150,7 @@ def show_options(app):
                     state="disabled" if initial is None else "normal").pack(anchor="w", pady=(12, 2))
     ttk.Label(general, text="Opening CallCapture does not begin recording." if initial is not None
               else "Unable to read the Windows Startup folder.").pack(anchor="w")
+    speech_changes = speech_tab(tabs, app)
     about = ttk.Frame(tabs, padding=16)
     tabs.add(about, text="About")
     ttk.Label(about, text=f"CallCapture for Windows  {VERSION}", font=("Segoe UI", 12, "bold")).pack(anchor="w")
@@ -93,6 +164,7 @@ def show_options(app):
     def save():
         try:
             changes = {} if app.explicit_keys else {"keys": ",".join(k.get() for k in keys)}
+            changes.update(speech_changes())
             app.save_options(changes)
             if initial is not None and startup.get() != initial:
                 set_startup(app.home, app.archive.recordings.parent, startup.get())

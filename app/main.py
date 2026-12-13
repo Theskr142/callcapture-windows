@@ -331,6 +331,8 @@ class Controller:
             self.recorder.attach()
             self.capture_error = ""
         elif action == "quit":
+            if getattr(self, "model_download", None) and not self.model_download.done():
+                raise ValueError("Please let the multilingual model finish installing before quitting.")
             if self.recorder.shutdown():
                 self.done = True
             else:

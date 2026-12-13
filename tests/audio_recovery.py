@@ -71,7 +71,7 @@ def exercise(worker, source, model, mode):
         temporary = output.with_suffix('.txt.partial')
         temporary.write_text('incomplete', encoding='utf-8')
         subprocess.run(args, timeout=300, check=True)
-        if temporary.exists() or lock.exists() or '[00:' not in output.read_text(encoding='utf-8'):
+        if temporary.read_text() != 'incomplete' or lock.exists() or '[00:' not in output.read_text(encoding='utf-8'):
             raise AssertionError('Retry did not publish a complete timestamped transcript.')
         stamp = output.stat().st_mtime_ns
         digest = hashlib.sha256(output.read_bytes()).digest()
@@ -79,7 +79,7 @@ def exercise(worker, source, model, mode):
         if output.stat().st_mtime_ns != stamp or hashlib.sha256(output.read_bytes()).digest() != digest:
             raise AssertionError('A duplicate request rewrote a completed transcript.')
         print('PASS: removal blocks only its own worker; separate installations respect the same output lock; '
-              'hard stop released locks, retry replaced partial, duplicate skipped.')
+              'hard stop released locks, retry left unrelated partial alone, duplicate skipped.')
 
 
 if __name__ == '__main__':

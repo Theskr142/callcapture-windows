@@ -139,7 +139,9 @@ class Archive:
             try:
                 source, target = self.paths(marker)
                 if (marker.read_text(encoding="utf-8").splitlines() != ["CallCapture F4 discard"]
-                        or source.with_suffix(".mkv.ready").exists() or target.exists()):
+                        or target.exists() or target.with_suffix(".txt.lock").exists()
+                        or any(source.with_suffix(".mkv." + tag).exists() for tag in
+                               ("ready", "failed", "no-transcript", "no-audio", "recovered", "recycled"))):
                     raise ValueError("Conflicting discard receipt")
                 if delete_when_closed(source):
                     marker.unlink()
@@ -167,6 +169,8 @@ class Archive:
                 self.notice(f"Transcript needs review · {target.name} · {problem}")
             else:
                 self.notice(f"Transcript ready · {target.name}")
+        elif target.exists():
+            self.notice("Transcript needs review. Another copy appeared during transcription and was kept.")
         elif source.exists():
             atomic_text(source.with_suffix(".mkv.failed"), str(code))
             self.notice("Transcription failed. Audio saved. Choose Retry transcripts to try again.")
@@ -174,7 +178,8 @@ class Archive:
     def start_worker(self, source, target, mode, app_name=None):
         python = self.home / "venv/Scripts/python.exe"
         command = [str(python), str(APP / "worker.py"), "--input", str(source),
-                   "--output", str(target), "--model", str(self.home / "model"), "--mode", mode]
+                   "--output", str(target), "--model", str(self.home / "model"), "--mode", mode,
+                   "--speech-settings", str(self.home / "preferences.json")]
         if app_name:
             command.append("--app-name=" + app_name)
         try:
@@ -261,7 +266,7 @@ class Archive:
                 names = {entry.name.lower(): entry.name for entry in entries}
             for name in sorted(names):
                 if name.endswith(".mkv") and not any(name + suffix in names for suffix in
-                        (".ready", ".discard", ".failed", ".no-transcript", ".recovered")):
+                        (".ready", ".discard", ".failed", ".no-transcript", ".no-audio", ".recovered", ".recycled")):
                     source = day / names[name]
                     try:
                         _, target = self.paths(source.with_suffix(".mkv.ready"))
