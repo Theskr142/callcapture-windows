@@ -2,12 +2,12 @@
 
 Choose a microphone and a running call app, record both sides on separate tracks, and save a timestamped English transcript on your PC. A ten-second sound check lets you hear your choices before recording. You can also capture computer playback or use the microphone alone.
 
-[Download CallCapture 0.3.3 for Windows x64](https://github.com/Theskr142/callcapture-windows/releases/download/v0.3.3/CallCapture-for-Windows-0.3.3-x64.zip) · [SHA-256 checksum](https://github.com/Theskr142/callcapture-windows/releases/download/v0.3.3/CallCapture-for-Windows-0.3.3-x64.zip.sha256)
+[Download CallCapture 0.4.0 for Windows x64](https://github.com/Theskr142/callcapture-windows/releases/download/v0.4.0/CallCapture-for-Windows-0.4.0-x64.zip) · [SHA-256 checksum](https://github.com/Theskr142/callcapture-windows/releases/download/v0.4.0/CallCapture-for-Windows-0.4.0-x64.zip.sha256)
 
 ## Install
 
 1. Use **Windows 11 x64** or **Windows 10 x64 22H2**, a Direct3D 11-capable graphics adapter, a working Windows audio input and at least 2 GiB of free space for setup. Leave additional space for calls. Install **64-bit Python 3.12** with Tcl/Tk, pip and the Windows launcher. Keep that Python installation available. If setup reports a missing Visual C++ runtime, install the Microsoft x64 redistributable. [Python for Windows](https://www.python.org/downloads/windows/) · [Microsoft Visual C++ x64 runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe)
-2. Download the Windows x64 ZIP and its matching SHA-256 file above. In PowerShell, run `Get-FileHash .\CallCapture-for-Windows-0.3.3-x64.zip` and compare its hash with the checksum file. Use **Extract All**.
+2. Download the Windows x64 ZIP and its matching SHA-256 file above. In PowerShell, run `Get-FileHash .\CallCapture-for-Windows-0.4.0-x64.zip` and compare its hash with the checksum file. Use **Extract All**.
 3. Open the extracted folder and double-click **Setup.cmd**. Choose whether you want a Start menu shortcut, then select **Download and install**. Setup fetches a dedicated portable OBS Studio, hash-checked Python packages and an English speech model. The per-user install goes in `%LOCALAPPDATA%\CallCapture for Windows`. The release is unsigned.
 4. Select **Open CallCapture**. For later sessions use the Start menu shortcut or **Start CallCapture.cmd** in the installed folder. The compact recorder opens in the bottom-right corner of your primary display. The panel shows the timer, recording controls and two volume meters. The meters light up during a recording or sound check. **Settings** opens the source pickers, sound check, and shortcuts. **Done** returns to the small panel. Starting a call brings the compact recorder back to the corner. Closing the panel hides it in the tray.
 
@@ -48,11 +48,15 @@ The app checks space before recording and periodically while recording. It warns
 
 ## Recordings and transcripts
 
+Choose **Settings > Recent calls** or use the tray menu. Search titles and transcript text, select a call to read it, or click a timestamp to listen from that point. Use headphones. Starting a recording or sound check stops playback. Refresh to see new results. A failed transcript can be retried individually, and unconfirmed calls can be reviewed for recovery.
+
+History reads existing dated folders on demand. Its search index lives in memory. Favorites and display titles live in `.callcapture/library.json` in your archive. Renaming a call keeps its original files and timestamps intact.
+
 The default archive is the **CallCapture Recordings** folder in your Windows Documents folder. Use the tray commands to open the dated `Recordings\YYYY-MM-DD` and `Transcripts\YYYY-MM-DD` folders. If Documents is synchronized by another service, its sync settings apply.
 
 Each MKV has a small black video placeholder and three audio tracks in order: the mix, your microphone, and call audio. The local CPU worker uses Whisper small.en on the mix, or on the microphone track in mic-only mode. It writes a UTF-8 TXT with the audio mode, segment start and end times, and a warning if a selected track has little signal. Existing Firefox recording receipts can still be transcribed. Recording and transcription use local files. Setup downloads the dependencies and model once. OBS or its plug-ins may perform their own update checks.
 
-Whisper can miss speech or get names and numbers wrong. Check the recording before relying on a transcript. Saved calls wait for transcription in the background. After an interruption, reopen CallCapture to resume unfinished work. Use **Retry transcripts** after correcting an error. Use **Settings ? More ? Review interrupted recordings** to select a closed call and its original audio mode. CallCapture checks the media before queuing a transcript. If necessary it tries to rebuild the audio tracks in a separate file. Keep the original for review. Some truncated files cannot be recovered.
+Whisper can miss speech or get names and numbers wrong. Check the recording before relying on a transcript. Saved calls wait for transcription in the background. After an interruption, reopen CallCapture to resume unfinished work. Use **Retry transcripts** after correcting an error. Use **Settings > More > Review interrupted recordings** to select a closed call and its original audio mode. CallCapture checks the media before queuing a transcript. If necessary it tries to rebuild the audio tracks in a separate file. Keep the original for review. Some truncated files cannot be recovered.
 
 If a model file is missing or damaged, open PowerShell in the installed folder and run `.\venv\Scripts\python.exe .\app\install_model.py --destination .\model`. This command verifies each model file and fetches replacements from the pinned revision. Then choose **Retry transcripts**.
 

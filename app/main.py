@@ -52,6 +52,7 @@ class Controller:
         self.last_notice = ""
         self.capture_error = ""
         self.archive = Archive(home, data, self.notice)
+        self.history = None
         fixtures = (options.fixture_mic, options.fixture_call) if options.fixture_mic else None
         self.recorder = Recorder(home, self.archive.recordings, fixtures, self.notice)
         legacy_app = "firefox.exe" if saved_mode == "browser" else ""
@@ -230,6 +231,8 @@ class Controller:
                 if problem:
                     raise ValueError(problem)
                 self.check.stop_playback()
+                if getattr(self, "history", None):
+                    self.history.stop_playback()
             if action == "sound-check":
                 self.require_idle()
                 self.check.clear()
@@ -265,6 +268,8 @@ class Controller:
             self.next_sources = 0
         elif action == "play-check":
             self.require_idle()
+            if self.history:
+                self.history.stop_playback()
             self.check.play()
             self.notice("Playing the sound check.")
         elif action == "shortcuts":
@@ -272,6 +277,12 @@ class Controller:
             if not self.explicit_keys:
                 self.settings["hotkeys"] = bool(self.hotkeys)
                 write_json(self.settings_path, self.settings)
+        elif action == "history":
+            from history import History
+            if self.history is None:
+                self.history = History(self.window, self.archive, self.require_idle)
+            self.check.stop_playback()
+            self.history.show()
         elif action in ("recordings", "transcripts"):
             os.startfile(getattr(self.archive, action))
         elif action == "retry":
@@ -462,6 +473,8 @@ class Controller:
 
     def close(self):
         try:
+            if self.history:
+                self.history.close()
             self.archive.pause()
             self.check.stop_playback()
             if self.done:

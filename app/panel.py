@@ -63,7 +63,7 @@ class Tray:
         menu = pystray.Menu(
             item("Open recording panel", "show", True), item("Start / save recording", "toggle"),
             item("Discard recording", "discard"), pystray.Menu.SEPARATOR,
-            item("Open recordings", "recordings"), item("Open transcripts", "transcripts"),
+            item("Recent calls", "history"), item("Open recordings", "recordings"), item("Open transcripts", "transcripts"),
             item("Retry failed transcripts", "retry"), item("Reconnect recorder", "reconnect"),
             pystray.Menu.SEPARATOR, item("Quit CallCapture", "quit"))
         self.icon = pystray.Icon("CallCapture.Windows", self.icons["busy"], "CallCapture", menu)
@@ -267,6 +267,9 @@ class Panel:
             menu.add_command(label=title, command=lambda a=action: command(a))
         self.more.configure(menu=menu)
         self.more.pack(side="right")
+
+        recent = ttk.Button(footer, text="Recent calls", command=lambda: command("history"))
+        recent.pack(side="right", padx=(4, 6))
 
         self.keys = tk.BooleanVar(value=False)
         self.toggle_keys = ttk.Checkbutton(footer, text=f"Global shortcuts: {keynames[0]} start/save, {keynames[1]} discard",

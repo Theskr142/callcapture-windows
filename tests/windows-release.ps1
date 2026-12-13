@@ -51,6 +51,8 @@ Check-Native 'Installed dependencies'
 Check-Native 'Controller, receipt and source health regressions'
 & $installedPython (Join-Path $repo 'tests\archive_review.py')
 Check-Native 'Interrupted call review and failed transcript reconciliation'
+& $installedPython (Join-Path $repo 'tests\library_checks.py')
+Check-Native 'Call history, transcript search and playback'
 & $installedPython (Join-Path $repo 'tests\ui_layout.py')
 Check-Native 'Panel layout, selectors and sound check controls'
 $keyOptions = @()
