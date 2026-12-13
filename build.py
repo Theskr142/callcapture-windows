@@ -16,7 +16,7 @@ FILES = (
     "app/main.py", "app/panel.py", "app/recorder.py", "app/runtime.py", "app/windows.py",
     "app/worker.py", "app/install_model.py", "app/soundcheck.py", "app/recovery.py", "app/CallCapture.ico",
     "app/history.py", "app/library.py", "app/playback.py",
-    "app/options.py", "app/updates.py", "app/version.py",
+    "app/options.py", "app/updates.py", "app/version.py", "app/theme.py",
     "app/speech.py",
     "app/storage.py", "app/storage_ui.py", "app/recycle.py",
     "capture/__init__.py", "capture/backend.py", "capture/obs_control.lua",

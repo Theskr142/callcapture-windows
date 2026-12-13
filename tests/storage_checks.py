@@ -316,7 +316,7 @@ class StorageTests(unittest.TestCase):
         self.assertIsNone(service.pending)
         self.archive.notice.assert_called_once()
 
-    def test_dashboard_requires_preview_and_confirmation(self):
+    def dashboard(self, settings=None):
         import tkinter as tk
         from storage_ui import show_storage
         service = self.service()
@@ -324,16 +324,71 @@ class StorageTests(unittest.TestCase):
         root.withdraw()
         self.addCleanup(root.destroy)
         with patch.object(tk.Toplevel, "deiconify"):
-            dashboard = show_storage(root, service)
-        self.addCleanup(dashboard.close)
+            dashboard = show_storage(root, service, settings=settings)
+        self.addCleanup(lambda: dashboard.close() if service.dashboard else None)
 
         def complete():
             deadline = time.monotonic() + 5
             while dashboard.task and time.monotonic() < deadline:
                 root.update()
             self.assertIsNone(dashboard.task)
+            root.update()
 
         complete()
+        return dashboard, complete
+
+    def test_overview_measures_all_categories_and_opens_recording_preferences(self):
+        settings = Mock()
+        dashboard, complete = self.dashboard(settings)
+        self.assertEqual(dashboard.tabs.index("current"), 0)
+        self.assertEqual(dashboard.path.get(), str(self.archive.recordings.parent))
+        self.assertTrue(dashboard.path.instate(["readonly"]))
+        self.assertEqual(dashboard.policy["text"], "Daily cleanup is off")
+        with patch("storage_ui.usage", return_value=(2**20, 3 * 2**20, 0, 2**30)):
+            dashboard.reload.invoke()
+            complete()
+        self.assertEqual([w["text"] for w in dashboard.values], ["1.0 MiB", "3.0 MiB", "0 B"])
+        self.assertIn("4.0 MiB", dashboard.total["text"])
+        self.assertEqual(dashboard.free["text"], "1.0 GiB")
+        self.assertIn("hours", dashboard.estimate["text"])
+        self.assertAlmostEqual(float(dashboard.bars[1].place_info()["relwidth"]), .75)
+        dashboard.measure((0, 0, 0, 0))
+        self.assertTrue(all(not bar.place_info() for bar in dashboard.bars))
+        self.assertEqual(dashboard.estimate["text"], "Low space")
+        dashboard.settings.invoke()
+        settings.assert_called_once_with()
+        self.assertIsNone(dashboard.service.dashboard)
+        self.assertFalse(dashboard.service.path.exists())
+        self.mover.assert_not_called()
+
+    def test_cleanup_change_in_rule_invalidates_preview_and_selection(self):
+        dashboard, complete = self.dashboard()
+        dashboard.tabs.select(1)
+        self.assertTrue(dashboard.scan.instate(["disabled"]))
+        dashboard.choices[1].current(1)
+        dashboard.choices[1].event_generate("<<ComboboxSelected>>")
+        dashboard.scan.invoke()
+        complete()
+        self.assertEqual(dashboard.tree.set("0", "files"), "Transcript")
+        dashboard.select_all()
+        complete()
+        self.assertIn("1 of 1 selected", dashboard.status["text"])
+        dashboard.choices[1].current(4)
+        dashboard.choices[1].event_generate("<<ComboboxSelected>>")
+        complete()
+        self.assertFalse(dashboard.tree.get_children())
+        self.assertIsNone(dashboard.plan)
+        self.assertTrue(dashboard.move.instate(["disabled"]))
+        self.assertTrue(dashboard.automatic.instate(["disabled"]))
+        dashboard.scan.invoke()
+        complete()
+        self.assertIn("No files match", dashboard.hint["text"])
+        self.mover.assert_not_called()
+
+    def test_dashboard_requires_preview_and_confirmation(self):
+        dashboard, complete = self.dashboard()
+        service = dashboard.service
+        dashboard.tabs.select(1)
         self.assertTrue(dashboard.automatic.instate(["disabled"]))
         dashboard.choices[0].current(1)
         dashboard.scan_now()
@@ -341,18 +396,25 @@ class StorageTests(unittest.TestCase):
         self.assertFalse(dashboard.tree.selection())
         self.assertTrue(dashboard.move.instate(["disabled"]))
         dashboard.select_all()
-        root.update()
+        complete()
         self.assertFalse(dashboard.move.instate(["disabled"]))
-        with patch("storage_ui.messagebox.askyesno", return_value=False):
+        with patch("storage_ui.messagebox.askyesno", return_value=False) as ask:
             dashboard.toggle()
+            self.assertIn("including unselected rows", ask.call_args.args[1])
             dashboard.manual()
+            self.assertIn("1 selected call", ask.call_args.args[1])
+            self.assertTrue(all(call.kwargs["default"] == "no" for call in ask.call_args_list))
         self.mover.assert_not_called()
         self.assertIsNone(service.policy)
         with patch("storage_ui.messagebox.askyesno", return_value=True):
             dashboard.toggle()
             self.assertEqual(service.policy.rules, Rules(30, 0))
+            self.assertEqual(dashboard.policy["text"], "Daily cleanup is on")
+            self.assertIn("30 days", dashboard.schedule["text"])
+            self.assertIn("Keep forever", dashboard.schedule["text"])
             dashboard.toggle()
             self.assertIsNone(service.policy)
+            self.assertEqual(dashboard.policy["text"], "Daily cleanup is off")
             dashboard.manual()
             complete()
         self.mover.assert_called_once()

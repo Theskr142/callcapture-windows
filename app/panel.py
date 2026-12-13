@@ -2,22 +2,16 @@
 
 import logging
 import tkinter as tk
-from tkinter import ttk
+from tkinter import font, ttk
 
 from PIL import Image, ImageDraw
 import pystray
 
+import theme
+from theme import ACCENT, AMBER, DANGER, INK, MINT, MUTED, NAVY, PAPER, RED, SOFT, SUBTLE, WHITE, icon, px
 from windows import APP_ICON, dock_panel, user32
 
 
-INK = "#192a33"
-MUTED = "#53646b"
-PAPER = "#f5f7f6"
-WHITE = "#ffffff"
-ACCENT = "#12645a"
-TEAL = "#75ddbd"
-RED = "#ff9993"
-AMBER = "#ffd18d"
 MODES = {"app": "Microphone + one app", "system": "Microphone + computer audio",
          "mic": "Microphone only"}
 SCOPE = {"app": "Other audible browser tabs may be included. Apps with the same executable name share one choice.",
@@ -101,7 +95,7 @@ class SourcePicker:
     """Keep a friendly label on screen and dispatch the stable source ID."""
 
     def __init__(self, parent, row, title, empty, on_select):
-        self.title = tk.Label(parent, text=title, bg=PAPER, fg=INK, anchor="w")
+        self.title = tk.Label(parent, text=title, bg=WHITE, fg=INK, anchor="w")
         self.title.grid(row=row, column=0, sticky="w", padx=(0, 10), pady=2)
         self.box = ttk.Combobox(parent, state="disabled", width=31, font=("Segoe UI", 10))
         self.box.grid(row=row, column=1, sticky="ew", pady=2)
@@ -144,87 +138,132 @@ class SourcePicker:
 class Panel:
     def __init__(self, root, command, mode, keynames):
         self.root = root
+        self.command = command
+        self.keynames = keynames
+        self.expanded = self.checking = self.has_check = self.pinned = False
+        self.render_key = self.docked_at = None
+        self.keys = tk.BooleanVar(root, value=False)
+        self.shortcut_locked = False
+        self.primary_action = "start"
+        self.live_controls = False
         root.title("CallCapture for Windows")
         root.resizable(False, False)
-        root.configure(background=PAPER)
         root.iconbitmap(default=str(APP_ICON))
         root.iconbitmap(str(APP_ICON))
-        root.option_add("*Font", ("Segoe UI", 10))
+        theme.configure(root)
+        root.configure(bg=WHITE)
         style = ttk.Style(root)
-        style.theme_use("clam")
-        style.configure("TButton", font=("Segoe UI", 10), padding=(10, 5), foreground=INK)
-        style.configure("Start.TButton", background=ACCENT, foreground=WHITE,
-                        bordercolor=ACCENT, lightcolor=ACCENT, darkcolor=ACCENT,
-                        font=("Segoe UI", 10, "bold"), padding=(13, 7))
-        style.map("Start.TButton", background=[("disabled", "#d5dedd"), ("active", "#15574f")],
-                  foreground=[("disabled", "#526563")])
-        style.configure("DiscardCheck.TButton", background="#f7d5d0", foreground="#682d27",
-                        font=("Segoe UI", 10, "bold"), padding=(10, 5))
-        style.map("DiscardCheck.TButton", background=[("disabled", "#d5dedd"), ("active", "#f6beb6")],
-                  foreground=[("disabled", "#526563")])
-        style.configure("TCheckbutton", background=PAPER, foreground=INK, font=("Segoe UI", 9))
-        style.map("TCheckbutton", background=[("active", PAPER)])
-
-        header = tk.Frame(root, bg=INK, padx=11, pady=5)
+        style.configure("Shortcuts.TButton", padding=(5, 4), font=("Segoe UI", 9, "bold"), relief="flat",
+                        background=SOFT, foreground=ACCENT, lightcolor=SOFT, darkcolor=SOFT,
+                        bordercolor=SOFT)
+        style.map("Shortcuts.TButton", background=[("active", "#C9EEE6")])
+        style.configure("Enable.TButton", padding=(5, 4), font=("Segoe UI", 9, "bold"),
+                        background="#FFF1D7", foreground="#8C4B07", lightcolor="#FFF1D7",
+                        darkcolor="#FFF1D7", bordercolor="#F2D391")
+        style.map("Enable.TButton", background=[("active", "#FFE7BB")])
+        style.configure("Nav.TButton", padding=(6, 6), font=("Segoe UI", 9),
+                        foreground=INK, background=PAPER, bordercolor=PAPER,
+                        darkcolor=PAPER, lightcolor=PAPER)
+        style.map("Nav.TButton", background=[("active", "#DFE9F0")])
+        style.configure("DiscardCheck.TButton", background="#FFF2F1",
+                        foreground=DANGER, padding=(8, 6), font=("Segoe UI", 10, "bold"),
+                        bordercolor="#F1CED0", lightcolor="#FFF2F1", darkcolor="#FFF2F1")
+        pad = px(root, 16)
+        header = tk.Frame(root, bg=NAVY, padx=pad, pady=px(root, 12))
         header.pack(fill="x")
-        line = tk.Frame(header, bg=INK)
-        line.pack(fill="x")
-        self.clock = tk.Label(line, text="00:00", bg=INK, fg="#c8d7d9",
-                              font=("Consolas", 12))
-        self.clock.pack(side="right")
-        self.status = tk.Label(line, text="Connecting to OBS", bg=INK, fg=AMBER,
-                               anchor="w", width=1, font=("Segoe UI", 11, "bold"))
-        self.status.pack(side="left", fill="x", expand=True)
-        self.source_summary = tk.Label(header, text=MODES.get(mode, ""), width=1, bg=INK,
-                                       fg="#c8d7d9", anchor="w", font=("Segoe UI", 9))
+        self.mark = tk.Label(header, bg=NAVY, image=icon(root, "wave", 29, MINT))
+        self.mark.pack(side="left", padx=(0, px(root, 10)))
+        self.clock = tk.Label(header, text="00:00", bg=NAVY, fg=WHITE, font=("Consolas", 21, "bold"))
+        self.clock.pack(side="right", padx=(8, 0))
+        line = tk.Frame(header, bg=NAVY)
+        line.pack(side="left", fill="x", expand=True)
+        self.status = tk.Label(line, text="Connecting…", bg=NAVY, fg=MINT,
+                               anchor="w", width=1, font=("Segoe UI", 13, "bold"))
+        self.status.pack(fill="x")
+        self.summary = MODES.get(mode, "")
+        self.summary_font = font.Font(root, family="Segoe UI", size=9)
+        self.source_summary = tk.Label(line, text=self.summary, width=1, bg=NAVY,
+                                       fg=SUBTLE, anchor="w", font=self.summary_font)
         self.source_summary.pack(fill="x")
+        self.source_summary.bind("<Configure>", self.fit_summary)
 
-        meters = tk.Frame(root, bg="#223641", padx=10, pady=5)
+        meters = tk.Frame(root, bg=WHITE, padx=pad, pady=px(root, 9))
         meters.pack(fill="x")
-        self.meters = []
-        self.activity = []
-        for title, color in (("Microphone", TEAL), ("App audio", "#89baff")):
-            row = tk.Frame(meters, bg=meters["bg"])
-            row.pack(fill="x", pady=1)
-            label = tk.Label(row, text=title, bg=row["bg"], fg=WHITE, width=13,
-                             anchor="w", font=("Segoe UI", 9))
-            label.pack(side="left")
-            graph = tk.Canvas(row, bg="#415866", width="1.60i", height=7, highlightthickness=0)
+        self.meters, self.activity = [], []
+        for title, symbol, color in (("Microphone", "mic", ACCENT), ("App audio", "audio", "#347BC2")):
+            row = tk.Frame(meters, bg=WHITE)
+            row.pack(fill="x", pady=2)
+            label = tk.Label(row, text=title, bg=WHITE, fg=INK, image=icon(root, symbol, 16, MUTED),
+                             compound="left", anchor="w", padx=4, font=("Segoe UI", 9))
+            label.pack(side="left", padx=(0, 7))
+            label.configure(width=px(root, 120))
+            graph = tk.Canvas(row, bg="#E3EBF0", width="1.68i", height=px(root, 6),
+                              highlightthickness=0, borderwidth=0)
             graph.pack(side="left", expand=True, fill="x")
-            fill = graph.create_rectangle(0, 0, 0, 7, fill=color, outline="")
+            fill = graph.create_rectangle(0, 0, 0, px(root, 6), fill=color, outline="")
             self.meters.append((label, graph, fill))
-            activity = tk.Label(row, bg=row["bg"], fg="#c8d7d9", width=12, anchor="e", font=("Segoe UI", 8))
+            activity = tk.Label(row, text="Off", bg=WHITE, fg=MUTED, width=13,
+                                anchor="e", font=("Segoe UI", 9))
             activity.pack(side="right")
             self.activity.append(activity)
 
-        buttons = tk.Frame(root, bg=INK, padx=9, pady=6)
-        buttons.pack(fill="x")
-        # Honor the action the user actually saw, even if OBS stopped just
-        # before the click. A stale Save button must never start a new call.
-        self.primary = ttk.Button(buttons, text="Start", width=6, style="Start.TButton",
-                                  state="disabled", command=lambda: command("save" if self.primary["text"] == "Save" else "start"))
-        self.primary.pack(side="left")
-        self.discard = ttk.Button(buttons, text="Discard", width=9, state="disabled",
+        self.alert = tk.Label(root, bg="#FFF4DE", fg="#874510", font=("Segoe UI", 9),
+                              wraplength="3.7i", anchor="w", justify="left", padx=pad, pady=6)
+        buttons = self.buttons = tk.Frame(root, bg=WHITE, padx=pad)
+        buttons.pack(fill="x", pady=(0, px(root, 12)))
+        buttons.columnconfigure(0, weight=1, uniform="actions")
+        buttons.columnconfigure(1, weight=1, uniform="actions")
+        # Bind the action that was shown. A stale Save must never start a new call.
+        self.primary = ttk.Button(buttons, text=" Start recording", style="Start.TButton", width=1,
+                                  image=icon(root, "record", 16, WHITE), compound="left", state="disabled",
+                                  command=lambda: command(self.primary_action))
+        self.primary.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+        self.discard = ttk.Button(buttons, text=" Discard", style="Danger.TButton", width=1, state="disabled",
+                                  image=icon(root, "trash", 16, DANGER), compound="left",
                                   command=lambda: command("discard"))
-        self.discard.pack(side="left", padx=(5, 0))
-        self.has_check = False
-        def discard_check_button(parent):
+        self.quick_check = ttk.Button(buttons, text=" Sound check", width=1,
+                                      image=icon(root, "wave", 17, ACCENT), compound="left",
+                                      command=lambda: command("sound-check"), state="disabled")
+        self.sample_action = ttk.Button(buttons, width=1, compound="left", style="Start.TButton",
+                                        command=lambda: command("save" if self.checking else "play-check"))
+
+        def discard_button(parent):
             return ttk.Button(parent, text="Discard sound check", style="DiscardCheck.TButton",
                               command=lambda: command("discard-check"))
-        self.compact_discard_check = discard_check_button(buttons)
-        self.settings_button = ttk.Button(buttons, text="Settings", width=8,
-                                          command=lambda: self.set_expanded(not self.expanded))
-        self.settings_button.pack(side="right", padx=(8, 0))
 
-        self.expanded = False
-        self.settings_frame = body = tk.Frame(root, bg=PAPER, padx=12, pady=7)
-        selector = tk.Frame(body, bg=PAPER)
+        self.compact_discard_check = discard_button(buttons)
+        self.quick_check.grid(row=0, column=1, sticky="ew", padx=(4, 0))
+
+        nav = tk.Frame(root, bg=PAPER, padx=px(root, 9), pady=px(root, 5))
+        nav.pack(fill="x")
+        self.recent = ttk.Button(nav, text=" Recent calls", style="Nav.TButton", compound="left",
+                                 image=icon(root, "history", 17, MUTED), command=lambda: command("history"))
+        self.recent.pack(side="left")
+        self.settings_button = ttk.Button(nav, text=" Settings", style="Nav.TButton", compound="left",
+                                          image=icon(root, "settings", 17, MUTED),
+                                          command=lambda: self.set_expanded(not self.expanded))
+        self.settings_button.pack(side="left", padx=4)
+        self.shortcut = ttk.Button(nav, text="Shortcuts", style="Shortcuts.TButton", compound="left",
+                                   image=icon(root, "keyboard", 17, ACCENT), command=self.shortcut_action)
+        self.shortcut.pack(side="right")
+
+        self.settings_view = theme.ScrollBody(root, lambda: root.winfo_screenheight() - 110 -
+                                               sum(w.winfo_reqheight() for w in (header, meters, buttons, nav)))
+        self.settings_frame = body = self.settings_view.body
+        body.configure(padx=pad, pady=10)
+        top = tk.Frame(body, bg=WHITE)
+        top.pack(fill="x", pady=(0, 4))
+        ttk.Label(top, text="Audio sources", style="Section.TLabel").pack(side="left")
+        self.refresh = ttk.Button(top, text=" Refresh", style="Quiet.TButton", compound="left",
+                                  image=icon(root, "refresh", 15, ACCENT), state="disabled",
+                                  command=lambda: command("refresh-sources"))
+        self.refresh.pack(side="right")
+        selector = tk.Frame(body, bg=WHITE)
         selector.pack(fill="x")
         selector.columnconfigure(1, weight=1)
-        tk.Label(selector, text="Record", bg=PAPER, fg=INK, anchor="w",
-                 font=("Segoe UI", 10, "bold")).grid(row=0, column=0, sticky="w", padx=(0, 10), pady=2)
-        self.mode = ttk.Combobox(selector, state="disabled", width=31, font=("Segoe UI", 10))
-        self.mode.grid(row=0, column=1, sticky="ew", pady=2)
+        ttk.Label(selector, text="Record").grid(row=0, column=0, sticky="w", padx=(0, 10), pady=3)
+        self.mode = ttk.Combobox(selector, state="disabled", width=31)
+        self.mode.grid(row=0, column=1, sticky="ew", pady=3)
         self.mode.set(MODES.get(mode, MODES["app"]))
         self.available_modes = []
         self.mode.bind("<<ComboboxSelected>>",
@@ -234,57 +273,82 @@ class Panel:
         self.app = SourcePicker(selector, 2, "Call app", "Choose a running app",
                                 lambda source: command("select-app:" + source))
 
-        scope_row = tk.Frame(body, bg=PAPER)
-        scope_row.pack(fill="x", pady=(4, 6))
-        self.refresh = ttk.Button(scope_row, text="Refresh sources", state="disabled",
-                                  command=lambda: command("refresh-sources"))
-        self.refresh.pack(side="right", padx=(8, 0))
-        self.scope = tk.Label(scope_row, bg=PAPER, fg=MUTED, wraplength="2.7i", justify="left",
-                              anchor="w", font=("Segoe UI", 9))
-        self.scope.pack(side="left", fill="x", expand=True)
-        check_row = tk.Frame(body, bg=PAPER)
-        check_row.pack(fill="x")
+        self.scope = tk.Label(body, bg=WHITE, fg=MUTED, wraplength="3.95i", justify="left", anchor="w",
+                              font=("Segoe UI", 9))
+        self.scope.pack(fill="x", pady=(3, 8))
+        ttk.Separator(body).pack(fill="x")
+        self.check_row = check_row = tk.Frame(body, bg=WHITE)
+        check_row.pack(fill="x", pady=(9, 3))
         self.check = ttk.Button(check_row, text="Sound check (10 s)", state="disabled",
                                 command=lambda: command("save" if self.checking else "sound-check"))
         self.check.pack(side="left")
-        self.play = ttk.Button(check_row, text="Play check", state="disabled",
-                               command=lambda: command("play-check"))
+        self.play = ttk.Button(check_row, text="Play check", state="disabled", command=lambda: command("play-check"))
         self.play.pack(side="left", padx=(5, 0))
-        self.settings_discard_check = discard_check_button(check_row)
-
-        self.detail = tk.Label(body, text="", bg=PAPER, fg=MUTED, wraplength="3.8i",
+        self.settings_discard_check = discard_button(check_row)
+        self.detail = tk.Label(body, text="", bg=WHITE, fg=MUTED, wraplength="4.1i",
                                justify="left", anchor="w", font=("Segoe UI", 9))
-        self.detail.pack(fill="x", pady=(0, 8))
-
-        footer = tk.Frame(body, bg=PAPER)
-        footer.pack(fill="x")
+        self.detail.pack(fill="x", pady=(0, 7))
+        ttk.Separator(body).pack(fill="x")
+        self.toggle_keys = ttk.Checkbutton(body, variable=self.keys, command=lambda: command("shortcuts"))
+        self.toggle_keys.pack(anchor="w", pady=6)
+        self.set_keynames(keynames)
+        self.notice = tk.Label(body, text="", bg=WHITE, fg=ACCENT, anchor="w", justify="left",
+                               wraplength="4i", font=("Segoe UI", 9))
+        footer = self.footer = tk.Frame(body, bg=WHITE)
+        footer.pack(fill="x", pady=(2, 0))
+        self.prefs = ttk.Button(footer, text=" Preferences", image=icon(root, "settings", 16, MUTED),
+                                compound="left", command=lambda: command("options"))
+        self.prefs.pack(side="left")
+        self.storage = ttk.Button(footer, text=" Storage", image=icon(root, "storage", 16, MUTED),
+                                  compound="left", command=lambda: command("storage"))
+        self.storage.pack(side="left", padx=(6, 0))
         self.more = ttk.Menubutton(footer, text="More")
         menu = tk.Menu(self.more, tearoff=False)
-        for title, action in (("Preferences and updates…", "options"), ("Storage…", "storage"),
-                              ("Setup guide…", "guide"),
-                              ("Open recordings", "recordings"), ("Open transcripts", "transcripts"),
-                              ("Review interrupted recordings…", "review-interrupted"),
+        for title, action in (("Setup guide…", "guide"), ("Open recordings", "recordings"),
+                              ("Open transcripts", "transcripts"), ("Review interrupted recordings…", "review-interrupted"),
                               ("Retry transcripts", "retry"), ("Reconnect recorder", "reconnect"),
                               ("Quit CallCapture", "quit")):
             menu.add_command(label=title, command=lambda a=action: command(a))
         self.more.configure(menu=menu)
         self.more.pack(side="right")
-
-        recent = ttk.Button(footer, text="Recent calls", command=lambda: command("history"))
-        recent.pack(side="right", padx=(4, 6))
-
-        self.keys = tk.BooleanVar(value=False)
-        self.toggle_keys = ttk.Checkbutton(footer, text=f"Global shortcuts: {keynames[0]} start/save, {keynames[1]} discard",
-                                         variable=self.keys, command=lambda: command("shortcuts"))
-        self.toggle_keys.pack(side="left")
-        self.notice = tk.Label(body, text="", bg=PAPER, fg=ACCENT, anchor="w", justify="left",
-                               wraplength="3.8i", font=("Segoe UI", 9))
-        self.notice.pack(fill="x")
-        self.render_key = None
-        self.checking = False
-        self.pinned = False
-        self.docked_at = None
         root.bind("<Configure>", self.on_configure, add="+")
+        root.bind("<Escape>", lambda e: self.set_expanded(False) if self.expanded else None)
+
+    def set_keynames(self, keys):
+        self.keynames = tuple(keys)
+        self.toggle_keys.configure(text=f"Global shortcuts    {keys[0]} start / save     {keys[1]} discard")
+        self.render_key = None
+        self.update_shortcut()
+
+    def fit_summary(self, event=None):
+        width = self.source_summary.winfo_width() - 4
+        text = self.summary
+        if width > 0 and self.summary_font.measure(text) > width:
+            low, high = 0, len(text)
+            while high > low:
+                middle = (low + high + 1) // 2
+                if self.summary_font.measure(text[:middle] + "…") > width:
+                    high = middle - 1
+                else:
+                    low = middle
+            text = text[:low].rstrip() + "…"
+        self.source_summary.configure(text=text)
+
+    def update_shortcut(self):
+        active = self.keys.get()
+        label = " / ".join(self.keynames)
+        text = f" {label} on" if active else f" Enable {label}"
+        if self.shortcut_locked:
+            text = " Shortcuts off"
+        self.shortcut.configure(text=text, style="Shortcuts.TButton" if active else "Enable.TButton",
+                                image=icon(self.root, "keyboard", 17, ACCENT if active else "#8C4B07"),
+                                state="disabled" if self.shortcut_locked else "normal")
+
+    def shortcut_action(self):
+        if self.keys.get():
+            self.command("options")
+        elif not self.shortcut_locked:
+            self.command("enable-shortcuts")
 
     def place(self, previous=None):
         try:
@@ -302,26 +366,34 @@ class Panel:
             return
         self.expanded = expanded
         if expanded:
-            self.settings_frame.pack(fill="both", expand=True)
+            self.settings_view.pack(fill="both", expand=True)
+            self.settings_view.view.yview_moveto(0)
         else:
-            self.settings_frame.pack_forget()
+            self.settings_view.pack_forget()
             self.settings_button.focus_set()
-        self.settings_button.configure(text="Done" if expanded else "Settings")
+        if expanded:
+            self.alert.pack_forget()
+        elif self.alert["text"]:
+            self.alert.pack(fill="x", before=self.buttons, pady=(0, 8))
+        self.settings_button.configure(text=" Done" if expanded else " Settings",
+                                       image=icon(self.root, "check" if expanded else "settings", 17, MUTED))
         self.place_discard()
 
     def place_discard(self):
-        if self.has_check:
-            self.discard.pack_forget()
-            if self.expanded:
-                self.compact_discard_check.pack_forget()
+        for button in (self.primary, self.quick_check, self.sample_action, self.discard, self.compact_discard_check):
+            button.grid_remove()
+        self.settings_discard_check.pack_forget()
+        if self.has_check and not self.expanded:
+            self.sample_action.grid(row=0, column=0, sticky="ew", padx=(0, 4))
+            self.compact_discard_check.grid(row=0, column=1, sticky="ew", padx=(4, 0))
+        elif self.expanded and (self.has_check or not self.live_controls):
+            self.primary.grid(row=0, column=0, columnspan=2, sticky="ew", padx=0)
+            if self.has_check:
                 self.settings_discard_check.pack(side="left", padx=(5, 0))
-            else:
-                self.settings_discard_check.pack_forget()
-                self.compact_discard_check.pack(side="left", after=self.primary, padx=(5, 0))
         else:
-            self.compact_discard_check.pack_forget()
-            self.settings_discard_check.pack_forget()
-            self.discard.pack(side="left", after=self.primary, padx=(5, 0))
+            self.primary.grid(row=0, column=0, columnspan=1, sticky="ew", padx=(0, 4))
+            second = self.discard if self.live_controls else self.quick_check
+            second.grid(row=0, column=1, sticky="ew", padx=(4, 0))
 
     def show(self, *, activate=True):
         if activate or not self.checking:
@@ -369,9 +441,9 @@ class Panel:
             title = "Save unconfirmed"
         elif error and ready:
             title = "Check recorder"
-        if phase == "recording" and state["warning"]:
+        if phase == "recording" and state["warning"] and not self.checking:
             title += " · Check sources"
-        color = RED if phase == "recording" else TEAL if phase == "idle" and can_start else AMBER
+        color = RED if phase == "recording" else MINT if phase == "idle" and can_start else AMBER
         if interrupted:
             detail = "Open More → Review interrupted recordings. Click Start to begin a new call."
         elif error:
@@ -395,7 +467,7 @@ class Panel:
                       "system": "Connect your microphone and playback device, then refresh the sources.",
                       "mic": "Connect your microphone, then refresh the sources."}.get(mode, "")
         elif ready:
-            detail = "Record with everyone’s permission."
+            detail = "Get permission first. Test audio for 10 seconds, then listen back."
         else:
             detail = ""
         notice = state["last_notice"]
@@ -405,6 +477,10 @@ class Panel:
         if ready and (attention or review_notice):
             color = AMBER
         can_discard_check = state.get("can_discard_check", state["can_replay_check"])
+        if ready and can_discard_check and not self.checking and not attention and saved_seconds is None:
+            title = "Sound check ready" if state["can_replay_check"] else "Check needs attention"
+            if not state["can_replay_check"]:
+                color = AMBER
         if state["worker_pid"] and not notice:
             notice = "Transcribing the saved recording locally…"
         elif not notice and state["failed_count"]:
@@ -413,13 +489,28 @@ class Panel:
                state["apps"], state["app_id"], state["microphones"], state["microphone_id"], self.checking,
                can_start, state["can_replay_check"], can_discard_check, state.get("output_label"))
         if self.render_key != key:
-            self.status.configure(text=title, fg=color)
+            self.keys.set(bool(state["hotkeys"]))
+            self.update_shortcut()
+            self.status.configure(text=title.removeprefix("●  "), fg=color)
+            self.mark.configure(image=icon(self.root, "check" if saved_seconds is not None else "wave", 29, color))
             if mode == "app":
                 app = next((item["label"] for item in state["apps"] if item["id"] == state["app_id"]),
                            state["app_id"] or "Choose an app")
-                summary = f"Mic + {app}"
+                summary = f"Microphone + {app}"
             else:
                 summary = MODES.get(mode, "")
+            if self.checking:
+                summary = "Stops automatically after 10 seconds"
+            elif ready and can_discard_check:
+                summary = "Listen back or discard this sample"
+                if notice.startswith(("Microphone heard", "Both sources")):
+                    summary = notice.split(".", 1)[0] + "  ·  Listen back below"
+                elif notice.startswith("Sound check:"):
+                    attention, detail = True, notice
+            elif saved_seconds is not None and not attention:
+                summary = "Saved on this PC  ·  You can start the next call"
+            elif ready and state["worker_pid"]:
+                summary += "  ·  Transcribing previous call"
             if interrupted:
                 summary = "Review call or click Start for a new one"
             elif attention:
@@ -430,19 +521,42 @@ class Panel:
                 summary = "Settings → More → Reconnect recorder"
             elif ready and not can_start:
                 summary = "Open Settings to choose sources"
-            self.source_summary.configure(text=summary, fg=AMBER if attention or review_notice else "#c8d7d9")
+            self.summary = summary
+            self.source_summary.configure(fg=AMBER if attention or review_notice else SUBTLE)
+            self.fit_summary()
+            alert = ""
+            if attention and detail:
+                alert = detail
+            elif notice and ("unavailable" in notice or "shortcut" in notice.lower()):
+                alert = notice
+            self.alert.configure(text=alert)
+            if alert and not self.expanded:
+                self.alert.pack(fill="x", before=self.buttons, pady=(0, 8))
+            else:
+                self.alert.pack_forget()
             self.detail.configure(text=detail, fg="#965022" if attention else MUTED)
             saving = phase in ("recording", "save delayed")
             can_record = ready and can_start
-            self.primary.configure(text="Save" if saving and not self.checking else "Start",
+            self.primary_action = "save" if saving and not self.checking else "start"
+            caption = "Save recording" if self.primary_action == "save" else "Start recording"
+            suffix = f"   {self.keynames[0]}" if self.keys.get() and not self.checking and not interrupted else ""
+            self.primary.configure(text=f" {caption}{suffix}",
+                                   image=icon(self.root, "stop" if self.primary_action == "save" else "record", 16, WHITE),
                                    state="normal" if not self.checking and (can_record or saving) else "disabled")
             has_check = self.checking or ready and can_discard_check
-            if self.has_check != has_check:
+            self.quick_check.configure(state="normal" if not self.checking and can_record else "disabled")
+            if self.has_check != has_check or self.live_controls != live:
+                self.live_controls = live
                 self.has_check = has_check
                 self.place_discard()
             can_discard = phase in ("recording", "starting", "discard delayed", "save delayed")
-            self.discard.configure(state="normal" if can_discard and not has_check else "disabled")
+            self.discard.configure(text=" Discard" + (f"   {self.keynames[1]}" if self.keys.get() else ""),
+                                   state="normal" if can_discard and not has_check else "disabled")
             check_state = "normal" if has_check and (can_discard or ready or phase == "stopping") else "disabled"
+            self.sample_action.configure(text=" Finish check" if self.checking else " Play check",
+                                         image=icon(self.root, "stop" if self.checking else "play", 16, WHITE),
+                                         state="normal" if (saving and self.checking) or
+                                         (ready and state["can_replay_check"]) else "disabled")
             self.compact_discard_check.configure(state=check_state)
             self.settings_discard_check.configure(state=check_state)
             self.available_modes = [m for m in state["modes"] if m in MODES]
@@ -460,8 +574,11 @@ class Panel:
                                  state="normal" if check_enabled else "disabled")
             self.play.configure(state="normal" if ready and state["can_replay_check"] else "disabled")
             self.refresh.configure(state="normal" if ready else "disabled")
-            self.keys.set(bool(state["hotkeys"]))
-            self.notice.configure(text=notice)
+            if notice and (not live or self.checking):
+                self.notice.configure(text=notice)
+                self.notice.pack(fill="x", before=self.footer, pady=(0, 6))
+            else:
+                self.notice.pack_forget()
             self.meters[1][0].configure(text="Computer audio" if mode == "system" else
                                         "App audio" if mode == "app" else "Call audio")
             self.render_key = key
@@ -475,7 +592,7 @@ class Panel:
         for index, ((_, graph, fill), db, heard) in enumerate(zip(self.meters, state["levels"], state["last_heard"])):
             off = ready or (index == 1 and mode == "mic")
             fraction = 0 if db is None or off or phase != "recording" else min(1, max(0, (db + 60) / 60))
-            graph.coords(fill, 0, 0, round(graph.winfo_width() * fraction), 7)
+            graph.coords(fill, 0, 0, round(graph.winfo_width() * fraction), graph.winfo_height())
             if off:
                 activity = "Off"
             elif phase != "recording":
@@ -487,5 +604,5 @@ class Panel:
             else:
                 elapsed = int(heard)
                 activity = f"Heard {elapsed}s ago" if elapsed < 60 else f"Heard {elapsed // 60}m ago"
-            self.activity[index].configure(text=activity)
+            self.activity[index].configure(text=activity, fg=ACCENT if activity == "Heard now" else MUTED)
         return title, color

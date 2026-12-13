@@ -85,7 +85,9 @@ class Controller:
         self.explicit_keys = bool(options.hotkeys) or options.no_hotkeys
         self.panel = Panel(window, self.ui_action, self.mode, self.keys)
         if options.no_hotkeys:
+            self.panel.shortcut_locked = True
             self.panel.toggle_keys.configure(state="disabled")
+            self.panel.update_shortcut()
         self.tray = None
         try:
             self.tray = Tray(self.events)
@@ -125,7 +127,10 @@ class Controller:
                 self.notice(registration.error)
             else:
                 self.hotkeys = registration
+                if self.last_notice.endswith("is unavailable. The panel buttons still work."):
+                    self.last_notice = ""
         self.panel.keys.set(bool(self.hotkeys))
+        self.panel.update_shortcut()
 
     def notice(self, text):
         if text != self.last_notice:
@@ -144,13 +149,14 @@ class Controller:
         self.require_idle()
         previous = self.keys
         chosen = parse_hotkeys(changes["keys"]) if "keys" in changes else previous
-        switch = chosen != previous and not self.explicit_keys
         enabled = bool(self.hotkeys)
+        requested = changes.get("hotkeys", enabled)
+        switch = (chosen != previous or enabled != requested) and not self.explicit_keys
         try:
             if switch:
                 self.keys = chosen
-                self.set_hotkeys(enabled)
-                if enabled and not self.hotkeys:
+                self.set_hotkeys(requested)
+                if requested and not self.hotkeys:
                     raise ValueError(self.last_notice)
             if "archive_path" in changes and self.retention.policy:
                 self.retention.disable()
@@ -161,7 +167,7 @@ class Controller:
                 self.set_hotkeys(enabled)
             raise
         self.settings.update(changes)
-        self.panel.toggle_keys.configure(text=f"Global shortcuts: {self.keys[0]} start/save, {self.keys[1]} discard")
+        self.panel.set_keynames(self.keys)
 
     def ui_action(self, action):
         try:
@@ -311,8 +317,10 @@ class Controller:
                 self.history.stop_playback()
             self.check.play()
             self.notice("Playing the sound check.")
-        elif action == "shortcuts":
-            self.set_hotkeys(not bool(self.hotkeys))
+        elif action in ("shortcuts", "enable-shortcuts"):
+            if self.no_hotkeys or (action == "enable-shortcuts" and self.hotkeys):
+                return
+            self.set_hotkeys(action == "enable-shortcuts" or not bool(self.hotkeys))
             if not self.explicit_keys:
                 self.settings["hotkeys"] = bool(self.hotkeys)
                 write_json(self.settings_path, self.settings)

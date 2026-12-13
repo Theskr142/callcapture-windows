@@ -61,6 +61,35 @@ class PreferencesTests(unittest.TestCase):
                 set_startup(home, None, False)
                 self.assertFalse(list(startup.iterdir()))
 
+    def test_recorder_shortcut_button_and_preferences(self):
+        app = Controller.__new__(Controller)
+        app.keys = ("F5", "F4")
+        app.explicit_keys = app.no_hotkeys = False
+        app.hotkeys, app.events, app.panel, app.require_idle = None, Mock(), Mock(), Mock()
+        app.settings, app.last_notice = {"mode": "mic", "hotkeys": False}, ""
+        with tempfile.TemporaryDirectory() as temp, patch("main.Hotkeys") as register:
+            app.settings_path = Path(temp) / "preferences.json"
+            blocked = "F5 is unavailable. The panel buttons still work."
+            pair = Mock(error="")
+            register.side_effect = [SimpleNamespace(error=blocked), pair, Mock(error="")]
+            app.dispatch("enable-shortcuts")
+            self.assertIsNone(app.hotkeys)
+            self.assertEqual(app.last_notice, blocked)
+            self.assertFalse(app.settings["hotkeys"])
+            app.dispatch("enable-shortcuts")
+            app.dispatch("enable-shortcuts")
+            self.assertEqual(register.call_count, 2)
+            self.assertIs(app.hotkeys, pair)
+            self.assertEqual(app.last_notice, "")
+            self.assertEqual(json.loads(app.settings_path.read_text()), {"mode": "mic", "hotkeys": True})
+            app.save_options({"keys": "F6,F7", "hotkeys": False})
+            pair.close.assert_called_once_with()
+            app.panel.keys.set.assert_called_with(False)
+            self.assertFalse(app.settings["hotkeys"])
+            app.save_options({"hotkeys": True})
+            register.assert_called_with(("F6", "F7"), app.events)
+            app.panel.keys.set.assert_called_with(True)
+
     def test_conflict_restores_previous_keys(self):
         app = Controller.__new__(Controller)
         app.keys = ("F5", "F4")

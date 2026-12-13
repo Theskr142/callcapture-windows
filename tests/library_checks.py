@@ -202,6 +202,104 @@ class LibraryTests(unittest.TestCase):
         until(lambda: view.selected and view.selected.favorite)
         self.assertTrue(view.window.winfo_ismapped())
 
+    def test_history_filters_match_navigation_and_playback_focus(self):
+        import tkinter as tk
+        import history
+        generate(self.audio)
+        self.target.write_text(
+            "Recording: Call-18-20-25.mkv\nAudio mode: Microphone + Example\n"
+            "Track check: Check the audio.\n\n"
+            "[00:00:01.250 to 00:00:02.400] [Mic] Delivery today?\n"
+            "[00:00:03.000 to 00:00:04.000] [Call audio] Delivery Friday.\n", encoding="utf-8")
+        original = self.target.read_bytes()
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        view = history.History(root, self.archive, Mock())
+        self.addCleanup(view.close)
+        view.show()
+
+        def wait_for(condition):
+            deadline = time.monotonic() + 6
+            while not condition() and time.monotonic() < deadline:
+                root.update()
+                time.sleep(.015)
+            self.assertTrue(condition())
+            root.update()
+
+        wait_for(lambda: view.length and view.links)
+        self.assertIn(history.call_date(view.selected), view.listing.item(self.key, "values")[0])
+        self.assertEqual(view.text.get("1.0", "1.end"), "Track check: Check the audio.")
+        self.assertEqual(view.links, {2: 1.25, 3: 3.0})
+        self.assertTrue(view.text.tag_ranges("mic") and view.text.tag_ranges("call"))
+        view.query.set("delivery")
+        wait_for(lambda: len(view.hits) == 2)
+        self.assertEqual(view.match_label["text"], "1 / 2")
+        view.next_match.invoke()
+        self.assertEqual(view.match_label["text"], "2 / 2")
+        view.next_match.invoke()
+        self.assertEqual(view.hit, 0)
+        view.previous_match.invoke()
+        self.assertEqual(str(view.text.tag_ranges("focus_match")[0]).split(".")[0], "3")
+        view.focus_search()
+        self.assertTrue(view.search_box.selection_present())
+        with patch("history.Playback") as player:
+            player.return_value.position = 3
+            player.return_value.finished.is_set.return_value = False
+            view.play_from(3)
+            self.assertEqual(view.active_line, 3)
+            self.assertTrue(view.text.tag_ranges("current"))
+            view.toggle_key(None)
+            self.assertFalse(view.text.tag_ranges("current"))
+            player.return_value.stop.assert_called_once()
+        view.clear.invoke()
+        view.favorites_only.invoke()
+        wait_for(lambda: not view.selected)
+        self.assertEqual(view.empty_title["text"], "No favorites yet")
+        view.show_all.invoke()
+        wait_for(lambda: view.selected and view.links)
+        self.assertFalse(view.favorites.get())
+        self.assertFalse(view.query.get())
+        self.assertEqual(self.target.read_bytes(), original)
+
+    def test_recovery_mode_requires_selection_and_rename_only_changes_display(self):
+        import tkinter as tk
+        import history
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        history.configure(root)
+        attempts = []
+
+        def choose():
+            dialog = next(w for w in root.winfo_children() if isinstance(w, history.RecoveryMode))
+            try:
+                attempts.append((dialog.confirm.instate(["disabled"]), dialog.validate()))
+                dialog.mode.set(history.MODES["mic"])
+                dialog.mode.event_generate("<<ComboboxSelected>>")
+                dialog.confirm.invoke()
+            finally:
+                if dialog.winfo_exists():
+                    dialog.cancel()
+
+        root.after(150, choose)
+        mode = history.RecoveryMode(root, "Test recovery")
+        self.assertEqual(attempts, [(True, False)])
+        self.assertEqual(mode.result, "mic")
+
+        def rename():
+            dialog = next(w for w in root.winfo_children() if isinstance(w, history.RenameCall))
+            try:
+                dialog.name.insert(0, "Friday appointment")
+                dialog.confirm.invoke()
+            finally:
+                if dialog.winfo_exists():
+                    dialog.cancel()
+        root.after(150, rename)
+        title = history.RenameCall(root, self.index().search()[0]).result
+        self.assertEqual(title, "Friday appointment")
+        self.assertTrue(self.audio.exists() and self.target.exists())
+
 
 if __name__ == "__main__":
     # Only the disposable desktop owns the Tk window. Never switch the input desktop.

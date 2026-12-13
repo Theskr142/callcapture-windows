@@ -82,27 +82,51 @@ def recover(archive, source, mode):
 
 def review(parent, archive, mode):
     from tkinter import messagebox, simpledialog, ttk
+    import theme
+
     calls = sorted(archive.interrupted(), reverse=True)
     if not calls:
-        messagebox.showinfo("Review recordings", "No interrupted recordings were found.", parent=parent)
+        messagebox.showinfo("Call recovery", "There are no interrupted recordings to review.", parent=parent)
         return
     modes = {"mic": "Microphone only", "app": "Microphone + one app", "system": "Microphone + computer audio"}
 
     class Review(simpledialog.Dialog):
         def body(self, frame):
-            ttk.Label(frame, text="Choose a closed recording and its original audio mode. "
-                      "Recovery keeps the original and queues the available audio for transcription.",
-                      wraplength=400, justify="left").pack(anchor="w", pady=8)
-            self.call = ttk.Combobox(frame, state="readonly", width=48,
+            self.configure(bg=theme.WHITE)
+            frame.configure(bg=theme.WHITE)
+            theme.header(frame, "Recover a recording", "Keep the original audio and try to create a transcript.",
+                         icon="recover").pack(fill="x")
+            body = ttk.Frame(frame, padding=(16, 12, 16, 0))
+            body.pack(fill="x")
+            ttk.Label(body, text="Interrupted recording", style="Section.TLabel").pack(anchor="w")
+            self.call = ttk.Combobox(body, state="readonly", width=45,
                                      values=[str(p.relative_to(archive.recordings)) for p in calls])
-            self.call.pack(fill="x", pady=4)
+            self.call.pack(fill="x", pady=(5, 8))
             self.call.current(0)
-            self.mode = ttk.Combobox(frame, state="readonly", values=list(modes.values()))
+            ttk.Button(body, text="Open folder", style="Quiet.TButton", command=self.open_folder,
+                       image=theme.icon(body, "folder", color=theme.ACCENT), compound="left").pack(anchor="w")
+            ttk.Label(body, text="What did you record?", style="Section.TLabel").pack(anchor="w", pady=(12, 0))
+            self.mode = ttk.Combobox(body, state="readonly", values=list(modes.values()))
             self.mode.set(modes[mode])
-            self.mode.pack(fill="x", pady=4)
-            ttk.Button(frame, text="Open recording folder", command=lambda:
-                       os.startfile(calls[self.call.current()].parent)).pack(anchor="w", pady=6)
+            self.mode.pack(fill="x", pady=(5, 8))
+            ttk.Label(body, text="Choose the audio sources used on this call. If a repair is needed, "
+                      "CallCapture saves a separate copy. Some audio may be missing.",
+                      style="Muted.TLabel", wraplength="4.4i", justify="left").pack(anchor="w")
             return self.call
+
+        def open_folder(self):
+            try:
+                os.startfile(calls[self.call.current()].parent)
+            except OSError as error:
+                messagebox.showerror("Could not open the recording folder", str(error), parent=self)
+
+        def buttonbox(self):
+            actions = ttk.Frame(self, padding=(21, 8, 21, 17))
+            actions.pack(fill="x")
+            ttk.Button(actions, text="Cancel", command=self.cancel).pack(side="left")
+            ttk.Button(actions, text="Recover recording", style="Start.TButton",
+                       command=self.ok).pack(side="right")
+            self.bind("<Escape>", self.cancel)
 
         def apply(self):
             self.result = calls[self.call.current()], list(modes)[self.mode.current()]

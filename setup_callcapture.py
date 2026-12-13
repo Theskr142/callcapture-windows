@@ -636,81 +636,138 @@ def launch_installed(home):
 def gui(home, operation):
     import tkinter as tk
     from tkinter import messagebox, ttk
-    root = tk.Tk()
-    root.title("CallCapture for Windows")
-    root.resizable(False, False)
-    if operation == "remove":
-        root.withdraw()
-        if messagebox.askyesno("Remove CallCapture", f"Remove the app, its OBS copy and its model?\n\n{home}\n\nYour recordings and transcripts are kept.", parent=root):
-            try:
-                complete = remove(home)
-                note = "" if complete else f"\n\nAdditional files remain at {home}."
-                messagebox.showinfo("CallCapture", "Removal finished. Your recordings and transcripts are kept." + note, parent=root)
-            except Exception as error:
-                messagebox.showerror("Removal stopped", str(error), parent=root)
-                return 1
-        return 0
-    body = ttk.Frame(root, padding=25)
-    body.pack()
-    existing = (home / MARKER).is_file()
-    interrupted = existing and (home / MAINTENANCE / "pending").exists()
-    actions = {"install": "Download and install", "update": "Update", "repair": "Repair", "rollback": "Roll back"}
-    if interrupted:
-        actions["rollback"] = "Recover installation"
-        options = ["rollback"]
-    elif existing:
-        options = ["repair"] if home == BUNDLE else ["update", "repair"]
-        if (home / MAINTENANCE / "previous").exists():
-            options.append("rollback")
-    else:
-        options = ["install"]
-    if operation in options:
-        options.remove(operation)
-        options.insert(0, operation)
-    title = "Manage CallCapture for Windows" if existing else "Set up CallCapture for Windows"
-    ttk.Label(body, text=title, font=("Segoe UI", 17, "bold")).pack(anchor="w")
-    if interrupted:
-        description = "Setup was interrupted. Recover the previous installation, then run Setup again."
-    elif existing:
-        description = ("Quit CallCapture before continuing. Setup keeps your settings, shortcuts and archive.\n\n"
-                       "Update installs the extracted release. Repair also reinstalls OBS and Python packages "
-                       "and checks the speech model. Allow 2 GiB free for repair.")
-        if "rollback" in options:
-            description += "\n\nRoll back restores the previous version."
-    else:
-        description = ("Setup downloads OBS Studio, Python packages and an English speech model. "
-                       "Allow at least 2 GiB free for setup. Recording and transcription work offline afterward.")
-    ttk.Label(body, text=f"{home}\n\n{description}", justify="left", wraplength=485, padding=(0,10,0,12)).pack(anchor="w")
-    integrated = tk.BooleanVar(value=True)
-    checkbox = ttk.Checkbutton(body, text="Add a Start menu shortcut", variable=integrated)
-    if not existing:
-        checkbox.pack(anchor="w", pady=12)
-    status = tk.StringVar(value="")
-    label = ttk.Label(body, textvariable=status, wraplength=480)
-    label.pack(anchor="w", pady=5)
-    messages = queue.Queue()
-    buttons = []
-    def finish(text, command):
-        for button in buttons:
-            button.pack_forget()
-        buttons[0].configure(text=text, state="normal", command=command)
-        buttons[0].pack(side="right")
-        root.protocol("WM_DELETE_WINDOW", root.destroy)
 
-    def poll():
-        while not messages.empty():
-            action, value = messages.get_nowait()
-            if action == "done":
-                status.set("Recovery complete. Run Setup again to update." if interrupted else "Setup complete.")
-                finish("Open CallCapture", launch)
-                return
-            if action == "error":
-                status.set("Setup stopped")
-                messagebox.showerror("Setup stopped", value, parent=root)
-                finish("Close", root.destroy)
-                return
-            status.set(value)
-        root.after(180, poll)
+    root = tk.Tk()
+    root.withdraw()
+    root.title("CallCapture for Windows")
+    # Setup also runs with isolated Python before CallCapture's dependencies exist.
+    sys.path.insert(0, str(BUNDLE / "app"))
+    try:
+        import theme
+        from version import VERSION
+    except ImportError:
+        messagebox.showerror("Setup files missing", "Extract the complete CallCapture ZIP, then run Setup.cmd "
+                             "from the extracted folder. Choose Repair if CallCapture is already installed.",
+                             parent=root)
+        root.destroy()
+        return 1
+    finally:
+        sys.path.pop(0)
+    theme.configure(root)
+    icon = BUNDLE / "app/CallCapture.ico"
+    if icon.is_file():
+        try:
+            root.iconbitmap(str(icon))
+        except tk.TclError:
+            pass  # A damaged icon should not prevent repair.
+    integrated = tk.BooleanVar(root, True)
+    messages = queue.Queue()
+    busy = False
+    result = 0
+    removing = operation == "remove"
+    width = min(root.winfo_pixels("5.1i"), root.winfo_screenwidth() - 100)
+    gutter = root.winfo_pixels("0.19i")
+
+    def close():
+        if busy:
+            messagebox.showinfo("CallCapture", "Please let this step finish before closing the window.", parent=root)
+        else:
+            root.destroy()
+
+    root.protocol("WM_DELETE_WINDOW", close)
+    root.bind("<Escape>", lambda event: close())
+
+    def page(title, subtitle, symbol):
+        for child in root.winfo_children():
+            child.destroy()
+        theme.header(root, title, subtitle, icon=symbol).pack(fill="x")
+        body = ttk.Frame(root, padding=gutter)
+        body.pack(fill="both", expand=True)
+        return body
+
+    def text(body, value, style="Body.TLabel", pad=(0, 0), indent=0):
+        field = ttk.Label(body, text=value, style=style, justify="left", wraplength=width - indent)
+        field.pack(anchor="w", padx=(indent, 0), pady=pad)
+
+    def read_only(parent, value, lines, wrap="word"):
+        field = tk.Text(parent, wrap=wrap, width=48, height=lines, padx=9, pady=6, relief="flat",
+                        bg=theme.PAPER, fg=theme.INK, font=(theme.FONT, 9), takefocus=True,
+                        highlightcolor=theme.ACCENT, highlightbackground=theme.PAPER)
+        field.insert("1.0", value)
+        field.configure(state="disabled")
+        # The Text class consumes Tab even when read-only. Keep keyboard navigation available.
+        def move(event):
+            target = field.tk_focusPrev() if event.state & 1 else field.tk_focusNext()
+            target.focus_set()
+            return "break"
+        field.bind("<Tab>", move)
+        return field
+
+    def footer(body, caption, action, *, cancel="Cancel", destructive=False):
+        bar = ttk.Frame(body)
+        bar.pack(fill="x", pady=(gutter, 0))
+        primary = ttk.Button(bar, text=caption, style="Danger.TButton" if destructive else "Start.TButton",
+                             command=action)
+        primary.pack(side="right")
+        if cancel:
+            secondary = ttk.Button(bar, text=cancel, command=close)
+            secondary.pack(side="left", padx=(0, 8))
+            if destructive:
+                secondary.focus_set()
+        return primary
+
+    def choose():
+        nonlocal result
+        result = 0
+        existing = (home / MARKER).is_file()
+        interrupted = existing and (home / MAINTENANCE / "pending").exists()
+        actions = {"install": "Download and install", "update": "Update", "repair": "Repair",
+                   "rollback": "Roll back", "remove": "Remove CallCapture"}
+        if removing:
+            body = page("Remove CallCapture?", "Uninstall from this Windows account", "trash")
+            text(body, "Your recordings and transcripts stay in place.", "Section.TLabel")
+            text(body, "This removes CallCapture, its settings, its copy of OBS Studio and downloaded speech "
+                 "models. Finish any active call and quit CallCapture first.", pad=(6, 0))
+            choices = ["remove"]
+        elif interrupted:
+            body = page("Resume setup", "An earlier update was interrupted", "recover")
+            text(body, "Restore the previous installation first. Your settings and saved calls stay in place. "
+                 "After recovery, run Setup again to update.")
+            actions["rollback"] = "Recover installation"
+            choices = ["rollback"]
+        elif existing:
+            body = page("Manage CallCapture", "Keep your settings, shortcuts and saved calls", "settings")
+            text(body, "Finish your call, let transcription finish and quit CallCapture before continuing.")
+            choices = ["repair"] if home == BUNDLE else ["update", "repair"]
+            if (home / MAINTENANCE / "previous").exists():
+                choices.append("rollback")
+        else:
+            body = page("Set up CallCapture", f"Windows  ·  Version {VERSION}", "wave")
+            text(body, "Before you start", "Section.TLabel")
+            text(body, "Allow at least 2 GiB of free space and stay connected while setup downloads OBS Studio, "
+                 "Python packages and the English speech model.", pad=(6, 0))
+            text(body, "After setup, recording and transcription work offline.", "Muted.TLabel", (6, 0))
+            choices = ["install"]
+
+        selected = tk.StringVar(root, operation if operation in choices else choices[0])
+        descriptions = {
+            "update": f"Install version {VERSION} and keep a copy of your previous version.",
+            "repair": "Download the recorder and Python packages again and check the speech model. Allow 2 GiB free.",
+            "rollback": "Return to the previous version saved on this PC.",
+        }
+        if existing and not interrupted and not removing:
+            for choice in choices:
+                radio = ttk.Radiobutton(body, text=actions[choice], value=choice, variable=selected,
+                                        command=lambda: primary.configure(text=actions[selected.get()]))
+                radio.pack(anchor="w", pady=(10, 1))
+                text(body, descriptions[choice], "Muted.TLabel", indent=root.winfo_pixels("0.25i"))
+        text(body, "Installation folder", "Section.TLabel", (gutter, 6))
+        read_only(body, str(home), 2, "char").pack(fill="x")
+        if choices == ["install"]:
+            ttk.Checkbutton(body, text="Add a Start menu shortcut", variable=integrated).pack(anchor="w", pady=(12, 0))
+        primary = footer(body, actions[selected.get()], lambda: begin(selected.get(), interrupted),
+                         destructive=removing)
+
     def launch():
         try:
             launch_installed(home)
@@ -718,34 +775,104 @@ def gui(home, operation):
             messagebox.showerror("Could not open CallCapture", str(error), parent=root)
             return
         root.destroy()
-    def begin(choice):
+
+    def finish(choice, interrupted, note):
+        if choice == "remove":
+            body = page("CallCapture removed", "Your recordings and transcripts are still available.", "check")
+            if note:
+                text(body, note)
+            footer(body, "Close", close, cancel=None)
+            return
+        title = {"install": "Ready to record", "update": "Update complete",
+                 "repair": "Repair complete", "rollback": "Previous version restored"}[choice]
+        if interrupted:
+            title = "Recovery complete"
+        elif note == "This release is already installed.":
+            title = "Release already installed"
+        body = page(title, "CallCapture for Windows", "check")
+        if interrupted:
+            text(body, "Run Setup again when you’re ready to update.")
+        elif choice == "install":
+            text(body, "Open CallCapture to choose your audio sources and try a sound check. "
+                 "Get permission before recording.")
+        else:
+            text(body, "Your settings, shortcuts and saved calls are in place.")
+        footer(body, "Open CallCapture", launch, cancel="Close")
+
+    def failed(error):
+        nonlocal result
+        result = 1
+        body = page("Removal stopped" if removing else "Setup stopped",
+                    "Review the issue before trying again.", "recover")
+        message = ttk.Frame(body)
+        message.pack(fill="x")
+        details = read_only(message, error, 6)
+        scrollbar = ttk.Scrollbar(message, command=details.yview)
+        details.configure(yscrollcommand=scrollbar.set)
+        scrollbar.pack(side="right", fill="y")
+        details.pack(fill="x")
+        footer(body, "Review options", choose, cancel="Close")
+
+    def begin(choice, interrupted):
+        nonlocal busy
+        if busy:
+            return
+        busy = True
         add = integrated.get()
-        checkbox.configure(state="disabled")
-        for button in buttons:
-            button.configure(state="disabled")
-        status.set("Checking the installation…")
-        root.protocol("WM_DELETE_WINDOW", lambda: messagebox.showinfo("Setup", "Please let setup finish.", parent=root))
+        title = {"install": "Installing CallCapture", "update": "Updating CallCapture",
+                 "repair": "Repairing CallCapture", "rollback": "Restoring CallCapture",
+                 "remove": "Removing CallCapture"}[choice]
+        body = page(title, "Keep this window open until the process finishes.", "settings")
+        status = ttk.Label(body, text="Checking the installation…", wraplength=width, justify="left")
+        status.pack(anchor="w")
+        progress = ttk.Progressbar(body, mode="indeterminate", length=width)
+        progress.pack(fill="x", pady=(gutter, 6))
+        progress.start(20)
+
+        def poll():
+            nonlocal busy
+            while not messages.empty():
+                action, value = messages.get_nowait()
+                if action == "progress":
+                    status.configure(text=value)
+                    continue
+                progress.stop()
+                busy = False
+                if action == "done":
+                    finish(choice, interrupted, value)
+                else:
+                    failed(value)
+                return
+            root.after(150, poll)
+
         def run():
             try:
-                def progress(line):
+                note = ""
+
+                def report(line):
+                    nonlocal note
+                    note = line
                     messages.put(("progress", line))
+
                 if choice == "install":
-                    install(home, add, None, progress)
+                    install(home, add, None, report)
+                elif choice == "remove":
+                    if not remove(home):
+                        note = f"Additional files remain in {home}."
                 else:
-                    maintain(home, choice, progress=progress)
-                messages.put(("done", ""))
+                    maintain(home, choice, progress=report)
+                messages.put(("done", note))
             except Exception as error:
                 messages.put(("error", str(error)))
+
         threading.Thread(target=run, daemon=False).start()
         poll()
-    controls = ttk.Frame(body)
-    controls.pack(fill="x", pady=(12, 0))
-    for choice in options:
-        button = ttk.Button(controls, text=actions[choice], command=lambda action=choice: begin(action))
-        button.pack(side="right", padx=(8, 0))
-        buttons.append(button)
+
+    choose()
+    root.resizable(False, False)
+    root.deiconify()
     root.mainloop()
-    return 0
+    return result
 
 
 def main():

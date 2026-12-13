@@ -12,6 +12,8 @@ New-Item -ItemType Directory -Path $scratch | Out-Null
 Write-Host "Temporary test folder: $scratch"
 $buildOutput = @(& $Python (Join-Path $repo 'build.py'))
 Check-Native 'Release build'
+& $Python (Join-Path $repo 'tests\setup_layout.py')
+Check-Native 'Setup and recovery layout'
 $buildOutput | Write-Host
 $buildResult = [regex]::Match([string]($buildOutput | Select-Object -Last 1), '^(?<digest>[0-9a-fA-F]{64}) +(?<archive>\S.*[.]zip)$')
 if (!$buildResult.Success) { throw 'Release build did not report its archive and SHA-256' }

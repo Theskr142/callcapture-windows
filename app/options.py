@@ -5,6 +5,7 @@ from pathlib import Path
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
+import theme
 from runtime import validate_location
 from updates import check_for_updates
 from speech import LANGUAGES, multilingual_ready, model_path, validate
@@ -18,6 +19,7 @@ def _window(app, name, title):
         existing.lift()
         return None
     dialog = tk.Toplevel(app.window)
+    theme.configure(dialog)
     setattr(app, name, dialog)
     dialog.title(title)
     dialog.resizable(False, False)
@@ -29,18 +31,31 @@ def show_guide(app):
     dialog = _window(app, "guide", "Set up CallCapture")
     if dialog is None:
         return
-    content = ttk.Frame(dialog, padding=20)
-    content.pack()
-    ttk.Label(content, text="Before your first call", font=("Segoe UI", 16, "bold")).pack(anchor="w")
-    for title, detail in (
-        ("1   Choose the audio", "Open your calling app. In Settings, choose the microphone and app, all computer "
-         "audio, or microphone only. App audio can include other browser tabs."),
-        ("2   Try a sound check", "Get permission before recording. Speak and play a sample. Use Play check "
-         "to listen, then Discard sound check to clear it."),
-        ("3   Pick your controls", f"Use Start and Save or enable global shortcuts ({app.keys[0]} start/save, "
-         f"{app.keys[1]} discard). Wait for the saved duration. Find the transcript in Recent calls.")):
-        ttk.Label(content, text=title, font=("Segoe UI", 10, "bold")).pack(anchor="w", pady=(12, 3))
-        ttk.Label(content, text=detail, wraplength="4i", justify="left").pack(anchor="w")
+    title = theme.header(dialog, "Before your first call", "Get permission from everyone before recording.")
+    title.pack(fill="x")
+    buttons = ttk.Frame(dialog, padding=(18, 12))
+    buttons.pack(side="bottom", fill="x")
+    view = theme.ScrollBody(dialog, lambda: dialog.winfo_screenheight() - 110 -
+                            title.winfo_reqheight() - buttons.winfo_reqheight())
+    view.pack(fill="both", expand=True)
+    content = view.body
+    content.configure(padx=20, pady=6)
+    for row, (symbol, heading, detail) in enumerate((
+        ("mic", "Choose what to capture", "Select a microphone and your calling app, or choose microphone only. "
+         "Recording a browser can include sound from other tabs."),
+        ("wave", "Try a sound check", "Speak and play a sample. The check stops after 10 seconds. "
+         "Play it back, then choose Discard sound check."),
+        ("keyboard", "Start and save", f"Use the recorder buttons or turn on global shortcuts for "
+         f"{app.keys[0]} to start or save and {app.keys[1]} to discard. Wait for the saved duration."),
+        ("history", "Find the call later", "Open Recent calls to search your transcript. "
+         "Choose a timestamp to play the recording from that point."))):
+        tk.Label(content, image=theme.icon(content, symbol, 21, theme.ACCENT), bg=theme.SOFT,
+                 width=theme.px(content, 38), height=theme.px(content, 38)).grid(
+                     row=row * 2, column=0, rowspan=2, sticky="nw", padx=(0, 14), pady=(12, 0))
+        ttk.Label(content, text=heading, style="Section.TLabel").grid(row=row * 2, column=1,
+                                                                     sticky="w", pady=(10, 2))
+        ttk.Label(content, text=detail, style="Subtitle.TLabel", wraplength="4.05i", justify="left").grid(
+            row=row * 2 + 1, column=1, sticky="w", pady=(0, 4))
 
     def finish(expand):
         if expand:
@@ -48,40 +63,67 @@ def show_guide(app):
             app.panel.set_expanded(True)
         dialog.destroy()
 
-    buttons = ttk.Frame(content)
-    buttons.pack(fill="x", pady=(18, 0))
-    ttk.Button(buttons, text="Choose sources", command=lambda: finish(True)).pack(side="right")
+    ttk.Button(buttons, text="Choose audio sources", style="Start.TButton",
+               command=lambda: finish(True)).pack(side="right")
     ttk.Button(buttons, text="Later", command=lambda: finish(False)).pack(side="left")
 
 
+def _page(tabs, name):
+    page = theme.ScrollBody(tabs, lambda: tabs.winfo_screenheight() - 152 - theme.px(tabs, 158))
+    page.body.configure(padx=18, pady=14)
+    tabs.add(page, text=name)
+    return page
+
+
+def _heading(page, symbol, text):
+    ttk.Label(page, text=" " + text, style="Section.TLabel", image=theme.icon(page, symbol, 18, theme.ACCENT),
+              compound="left").pack(anchor="w", pady=(0, 5))
+
+
+def _hint(page, text):
+    ttk.Label(page, text=text, style="Subtitle.TLabel", wraplength="4.85i",
+              justify="left").pack(anchor="w", pady=(3, 7))
+
+
 def speech_tab(tabs, app):
-    page = ttk.Frame(tabs, padding=16)
-    tabs.add(page, text="Transcription")
+    page = _page(tabs, "Transcription").body
     try:
         prefs = validate(app.settings)
     except ValueError:
         prefs = validate({})
+    _heading(page, "transcript", "Transcript format")
     labels = tk.BooleanVar(page, value=prefs["track_labels"])
     ttk.Checkbutton(page, text="Label microphone and call audio separately", variable=labels).pack(anchor="w")
-    ttk.Label(page, text="Uses each track separately and can take longer. Labels identify inputs, "
-              "not individual people.", wraplength="4i").pack(anchor="w", pady=(3, 10))
-    ttk.Label(page, text="Vocabulary hints  ·  up to 400 characters").pack(anchor="w")
-    hints = tk.Text(page, width=38, height=3, font=("Segoe UI", 10), wrap="word", undo=True)
-    hints.pack(fill="x", pady=5)
+    _hint(page, "This can take longer. People on the same track share a label.")
+    hint_label = tk.StringVar(page)
+    ttk.Label(page, textvariable=hint_label).pack(anchor="w", pady=(5, 0))
+    hints = tk.Text(page, width=43, height=3, font=("Segoe UI", 10), wrap="word", undo=True,
+                    highlightthickness=1, highlightcolor=theme.ACCENT, highlightbackground="#C1D0DB",
+                    padx=8, pady=5, borderwidth=0, foreground=theme.INK)
+    hints.pack(fill="x", pady=(5, 0))
     hints.insert("1.0", prefs["vocabulary"])
-    ttk.Label(page, text="Examples include names, brands and technical terms.").pack(anchor="w")
-    ttk.Label(page, text="Spoken language").pack(anchor="w", pady=(14, 0))
+
+    def count(event=None):
+        length = len(hints.get("1.0", "end-1c").strip())
+        hint_label.set(f"Names and vocabulary hints   ·   {length} / 400")
+        hints.edit_modified(False)
+
+    count()
+    hints.bind("<<Modified>>", count)
+    hints.bind("<Tab>", lambda e: (e.widget.tk_focusNext().focus_set(), "break")[1])
+    ttk.Separator(page).pack(fill="x", pady=14)
+    _heading(page, "audio", "Spoken language")
     language = ttk.Combobox(page, values=list(LANGUAGES.values()), state="readonly")
     language.set(LANGUAGES[prefs["language"]])
     language.pack(fill="x", pady=5)
-    ttk.Label(page, text="English uses small.en. Other languages and automatic detection use "
-              "the optional multilingual base model. Audio stays on your PC.", wraplength="4i").pack(anchor="w")
+    _hint(page, "English is included. Other languages and automatic detection need the multilingual model. "
+          "Audio stays on this PC.")
     status = tk.StringVar(page)
 
     def update_status():
         ready = multilingual_ready(app.home)
         status.set("Multilingual model installed" if ready else "Optional download · 148 MB")
-        download.configure(text="Verify or repair" if ready else "Download model", state="normal")
+        download.configure(text=" Verify or repair" if ready else " Download model", state="normal")
 
     def monitor():
         if not app.model_download.done():
@@ -105,9 +147,12 @@ def speech_tab(tabs, app):
             pool.shutdown(wait=False)
         monitor()
 
-    download = ttk.Button(page, command=install)
-    download.pack(anchor="w", pady=(8, 4))
-    ttk.Label(page, textvariable=status, wraplength="4i").pack(anchor="w")
+    model = ttk.Frame(page)
+    model.pack(fill="x", pady=(4, 0))
+    download = ttk.Button(model, command=install, image=theme.icon(model, "download", 16, theme.ACCENT),
+                          compound="left", style="Good.TButton")
+    download.pack(side="left", padx=(0, 10))
+    ttk.Label(model, textvariable=status, style="Muted.TLabel", wraplength="2.4i").pack(side="left")
     update_status()
     if getattr(app, "model_download", None) and not app.model_download.done():
         monitor()
@@ -123,19 +168,21 @@ def speech_tab(tabs, app):
 
 
 def recording_tab(tabs, app):
-    page = ttk.Frame(tabs, padding=16)
-    tabs.add(page, text="Recording")
-    ttk.Label(page, text="Audio quality per track", font=("Segoe UI", 11, "bold")).pack(anchor="w")
+    tab = _page(tabs, "Recording")
+    page = tab.body
+    _heading(page, "wave", "Audio quality")
     rates = {96: "Compact  ·  96 kbps", 128: "Standard  ·  128 kbps", 192: "High  ·  192 kbps"}
     quality = ttk.Combobox(page, values=list(rates.values()), state="readonly", width=32)
     bitrate = app.settings.get("bitrate")
     quality.set(rates.get(bitrate, rates[128]) if type(bitrate) is int else rates[128])
-    quality.pack(fill="x", pady=(6, 12))
+    quality.pack(fill="x", pady=(6, 4))
+    _hint(page, "Standard works well for calls. Compact saves space. Higher quality uses more space per audio track.")
+    ttk.Separator(page).pack(fill="x", pady=12)
     current = app.archive.recordings.parent
     saved = app.settings.get("archive_path") or str(current)
     selected = tk.StringVar(page, value=saved)
-    ttk.Label(page, text="Archive folder", font=("Segoe UI", 11, "bold")).pack(anchor="w")
-    ttk.Label(page, textvariable=selected, wraplength="4i").pack(anchor="w", pady=6)
+    _heading(page, "folder", "Recordings and transcripts")
+    ttk.Entry(page, textvariable=selected, state="readonly").pack(fill="x", pady=6)
 
     def browse():
         folder = filedialog.askdirectory(parent=page, initialdir=current, mustexist=True,
@@ -143,11 +190,14 @@ def recording_tab(tabs, app):
         if folder:
             selected.set(str(Path(folder).resolve()))
 
-    ttk.Button(page, text="Choose folder…", command=browse).pack(anchor="w")
-    ttk.Label(page, text="Changes apply after you quit and reopen CallCapture. Existing audio and "
-              "transcripts stay where they are. Choose the previous folder to return to that history. "
-              "Switching folders turns off daily cleanup.", wraplength="4i").pack(anchor="w", pady=12)
-    ttk.Label(page, text=f"Currently open\n{current}", wraplength="4i").pack(anchor="w")
+    ttk.Button(page, text="Choose folder…", style="Good.TButton", command=browse).pack(anchor="w", pady=4)
+    _hint(page, "Switching folders turns off daily cleanup. Existing files stay where they are. "
+          "Choose the previous folder to see those calls again.")
+    tk.Label(page, text="Quit and reopen CallCapture to apply changes on this tab.", font=("Segoe UI", 10),
+             wraplength="4.3i", justify="left", bg=theme.SOFT, fg=theme.ACCENT, anchor="w",
+             padx=12, pady=10).pack(fill="x", pady=(12, 0))
+    if str(current) != saved:
+        _hint(page, f"Current folder  ·  {current}")
 
     def changes():
         result = {"bitrate": list(rates)[quality.current()]}
@@ -158,7 +208,7 @@ def recording_tab(tabs, app):
             result["archive_path"] = str(folder)
         return result
 
-    return page, changes
+    return tab, changes
 
 
 def show_options(app, recording=False):
@@ -167,23 +217,53 @@ def show_options(app, recording=False):
         if recording:
             app.tabs.select(app.recording_page)
         return
-    body = ttk.Frame(dialog, padding=14)
+    theme.header(dialog, "Preferences", "Choose how CallCapture works on this PC.", icon="settings").pack(fill="x")
+    body = ttk.Frame(dialog, padding=(14, 12), style="Paper.TFrame")
     body.pack(fill="both", expand=True)
-    tabs = ttk.Notebook(body)
+    tabs = ttk.Notebook(body, width="5.35i")
     tabs.pack(fill="both", expand=True)
-    general = ttk.Frame(tabs, padding=16)
-    tabs.add(general, text="General")
-    ttk.Label(general, text="Global shortcuts", font=("Segoe UI", 11, "bold")).pack(anchor="w")
-    ttk.Label(general, text="Turn shortcuts on or off in the recorder’s Settings.").pack(anchor="w", pady=4)
+    tabs.enable_traversal()
+    general = _page(tabs, "General").body
+    _heading(general, "keyboard", "Keyboard shortcuts")
+    original = app.panel.keys.get()
+    enabled = tk.BooleanVar(dialog, value=original)
+    app.shortcut_choice = ttk.Checkbutton(general, text="Enable global shortcuts", variable=enabled,
+                                         state="disabled" if app.explicit_keys else "normal")
+    app.shortcut_choice.pack(anchor="w")
     fields = ttk.Frame(general)
-    fields.pack(anchor="w", pady=8)
+    fields.pack(fill="x", pady=(10, 8))
     keys = []
-    for label, value in zip(("Start / save", "Discard"), app.keys):
-        ttk.Label(fields, text=label).pack(side="left", padx=(0, 6))
+    for i, (label, value) in enumerate(zip(("Start / save", "Discard"), app.keys)):
+        fields.columnconfigure(i, weight=1, uniform="shortcut")
+        ttk.Label(fields, text=label).grid(row=0, column=i, sticky="w", pady=(0, 3))
         selected = tk.StringVar(dialog, value=value)
         ttk.Combobox(fields, width=6, textvariable=selected, values=[f"F{i}" for i in range(1, 25)],
-                     state="disabled" if app.explicit_keys else "readonly").pack(side="left", padx=(0, 16))
+                     state="disabled" if app.explicit_keys else "readonly").grid(row=1, column=i, sticky="ew",
+                                                                                padx=(0, 12))
         keys.append(selected)
+    summary = tk.Label(general, font=("Segoe UI", 10), justify="left", anchor="w", wraplength="4.35i",
+                       padx=12, pady=10)
+    summary.pack(fill="x", pady=6)
+
+    def explain(*_):
+        start, drop = [k.get() for k in keys]
+        active = enabled.get() and start != drop
+        if app.explicit_keys:
+            message = "Shortcut settings are controlled by the way CallCapture was started."
+        elif start == drop:
+            message = "Choose a different key for each action."
+        elif enabled.get():
+            message = f"While CallCapture is open, {start} starts or saves and {drop} discards, even in another app."
+        else:
+            message = f"Shortcuts are off. Use the recorder buttons or enable shortcuts above to use {start} and {drop}."
+        summary.configure(text=message, bg=theme.SOFT if active else "#FFF4DE",
+                          fg=theme.ACCENT if active else "#874510")
+
+    for var in [enabled, *keys]:
+        var.trace_add("write", explain)
+    explain()
+    ttk.Separator(general).pack(fill="x", pady=15)
+    _heading(general, "play", "Windows sign-in")
     try:
         initial = startup_enabled(app.home)
     except OSError:
@@ -191,26 +271,47 @@ def show_options(app, recording=False):
     startup = tk.BooleanVar(dialog, value=bool(initial))
     ttk.Checkbutton(general, text="Open CallCapture when I sign in to Windows", variable=startup,
                     state="disabled" if initial is None else "normal").pack(anchor="w", pady=(12, 2))
-    ttk.Label(general, text="Opening CallCapture does not begin recording." if initial is not None
-              else "Unable to read the Windows Startup folder.").pack(anchor="w")
+    _hint(general, "Recording only starts when you choose Start or use your shortcut." if initial is not None
+          else "The Windows Startup folder is unavailable.")
     app.tabs = tabs
     app.recording_page, recording_changes = recording_tab(tabs, app)
     if recording:
         tabs.select(app.recording_page)
     speech_changes = speech_tab(tabs, app)
-    about = ttk.Frame(tabs, padding=16)
-    tabs.add(about, text="About")
-    ttk.Label(about, text=f"CallCapture for Windows  {VERSION}", font=("Segoe UI", 12, "bold")).pack(anchor="w")
-    ttk.Label(about, text=f"Recorder   {app.recorder.phase}\nTranscription   "
-              f"{'Working' if app.archive.worker else 'Idle'}\nTranscripts needing review   {app.archive.failed_count}"
-              f"\n\nArchive\n{app.archive.recordings.parent}", wraplength="4i").pack(anchor="w", pady=10)
-    ttk.Button(about, text="Check for updates", command=lambda: check_for_updates(dialog, VERSION)).pack(anchor="w")
-    ttk.Label(about, text="Contacts GitHub only when you click. Run Setup.cmd from the extracted "
-              "release to update, repair or roll back.", wraplength="4i").pack(anchor="w", pady=6)
+    about = _page(tabs, "About").body
+    _heading(about, "wave", f"CallCapture for Windows   ·   {VERSION}")
+    _hint(about, "Recordings and transcripts are processed on this PC.")
+    statuses = []
+    for name in ("Recorder", "Transcription", "Transcripts needing review"):
+        row = ttk.Frame(about)
+        row.pack(fill="x", pady=5)
+        ttk.Label(row, text=name).pack(side="left")
+        status = ttk.Label(row, style="Accent.TLabel")
+        status.pack(side="right")
+        statuses.append(status)
+
+    def show_state(event):
+        if tabs.select() == str(about.master.master):
+            phase = app.recorder.phase
+            statuses[0].configure(text="Ready" if phase == "idle" else phase.capitalize())
+            statuses[1].configure(text="Working" if app.archive.worker else "Idle")
+            statuses[2].configure(text=str(app.archive.failed_count))
+
+    tabs.bind("<<NotebookTabChanged>>", show_state, add="+")
+    ttk.Separator(about).pack(fill="x", pady=14)
+    _heading(about, "folder", "Current archive")
+    _hint(about, str(app.archive.recordings.parent))
+    ttk.Button(about, text=" Check for updates", image=theme.icon(about, "refresh", 16, theme.ACCENT),
+               compound="left", style="Good.TButton",
+               command=lambda: check_for_updates(dialog, VERSION)).pack(anchor="w", pady=(12, 4))
+    _hint(about, "This checks GitHub on request. To update, repair or roll back, quit CallCapture and "
+          "run Setup.cmd from an extracted release.")
 
     def save():
         try:
             changes = {} if app.explicit_keys else {"keys": ",".join(k.get() for k in keys)}
+            if not app.explicit_keys and enabled.get() != original:
+                changes["hotkeys"] = enabled.get()
             changes.update(speech_changes())
             changes.update(recording_changes())
             app.save_options(changes)
@@ -221,7 +322,8 @@ def show_options(app, recording=False):
             return
         dialog.destroy()
 
-    footer = ttk.Frame(body)
+    footer = ttk.Frame(body, style="Paper.TFrame")
     footer.pack(fill="x", pady=(12, 0))
-    ttk.Button(footer, text="Save changes", command=save).pack(side="right")
+    app.save_button = ttk.Button(footer, text="Save changes", command=save, style="Start.TButton")
+    app.save_button.pack(side="right")
     ttk.Button(footer, text="Cancel", command=dialog.destroy).pack(side="right", padx=8)

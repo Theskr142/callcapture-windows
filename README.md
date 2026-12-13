@@ -2,12 +2,12 @@
 
 Choose a microphone and a running call app, record both sides on separate tracks, and save a timestamped transcript on your PC. A ten-second sound check lets you hear your choices before recording. You can also capture computer playback or use the microphone alone.
 
-[Download CallCapture 0.6.0 for Windows x64](https://github.com/Theskr142/callcapture-windows/releases/download/v0.6.0/CallCapture-for-Windows-0.6.0-x64.zip) · [SHA-256 checksum](https://github.com/Theskr142/callcapture-windows/releases/download/v0.6.0/CallCapture-for-Windows-0.6.0-x64.zip.sha256)
+[Download CallCapture 0.7.0 for Windows x64](https://github.com/Theskr142/callcapture-windows/releases/download/v0.7.0/CallCapture-for-Windows-0.7.0-x64.zip) · [SHA-256 checksum](https://github.com/Theskr142/callcapture-windows/releases/download/v0.7.0/CallCapture-for-Windows-0.7.0-x64.zip.sha256)
 
 ## Install
 
 1. Use **Windows 11 x64** or **Windows 10 x64 22H2**, a Direct3D 11-capable graphics adapter, a working Windows audio input and at least 2 GiB of free space for setup. Leave additional space for calls. Install **64-bit Python 3.12** with Tcl/Tk, pip and the Windows launcher. Keep that Python installation available. If setup reports a missing Visual C++ runtime, install the Microsoft x64 redistributable. [Python for Windows](https://www.python.org/downloads/windows/) · [Microsoft Visual C++ x64 runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe)
-2. Download the Windows x64 ZIP and its matching SHA-256 file above. In PowerShell, run `Get-FileHash .\CallCapture-for-Windows-0.6.0-x64.zip` and compare its hash with the checksum file. Use **Extract All**.
+2. Download the Windows x64 ZIP and its matching SHA-256 file above. In PowerShell, run `Get-FileHash .\CallCapture-for-Windows-0.7.0-x64.zip` and compare its hash with the checksum file. Use **Extract All**.
 3. Open the extracted folder and double-click **Setup.cmd**. Choose whether you want a Start menu shortcut, then select **Download and install**. Setup fetches a dedicated portable OBS Studio, hash-checked Python packages and an English speech model. The per-user install goes in `%LOCALAPPDATA%\CallCapture for Windows`. The release is unsigned.
 4. Select **Open CallCapture**. For later sessions use the Start menu shortcut or **Start CallCapture.cmd** in the installed folder. The compact recorder opens in the bottom-right corner of your primary display. The panel shows the timer, recording controls and two volume meters. The meters light up during a recording or sound check. **Settings** opens the source pickers, sound check, and shortcuts. **Done** returns to the small panel. Starting a call brings the compact recorder back to the corner. Closing the panel hides it in the tray.
 
@@ -15,15 +15,15 @@ Setup saves space by leaving out OBS developer debugging files and using Windows
 
 ### Update, repair or roll back
 
-Use **Settings > More > Preferences and updates > About** to see your version and check GitHub on demand. There is no automatic update. Download, verify and extract the new release. Finish your call, wait for transcription and quit CallCapture. Run **Setup.cmd** from the extracted folder and choose **Update**. Keep your settings, archive and existing shortcuts. **Repair** also reinstalls private dependencies. **Roll back** restores the previous version when available. If maintenance was interrupted, choose **Recover installation** and then rerun Setup.
+Use **Settings > Preferences > About** to see your version and check GitHub on demand. There is no automatic update. Download, verify and extract the new release. Finish your call, wait for transcription and quit CallCapture. Run **Setup.cmd** from the extracted folder and choose **Update**. Keep your settings, archive and existing shortcuts. **Repair** also reinstalls private dependencies. **Roll back** restores the previous version when available. If maintenance was interrupted, choose **Recover installation** and then rerun Setup.
 
-The first-run guide is also available under **Settings > More > Setup guide**. To change the two global function keys or opt into launching at Windows sign-in, use **Preferences and updates > General**. Enable global shortcuts in the recorder's Settings. A failed change to active shortcuts restores the previous keys when available. The controls below use the default keys.
+The first-run guide is also available under **Settings > More > Setup guide**. To change the two global function keys or opt into launching at Windows sign-in, use **Settings > Preferences > General**. The recorder shows **F5 / F4 on** when Windows has registered both shortcuts. If they are off, choose **Enable F5 / F4** right on the recorder. A failed change to active shortcuts restores the previous keys when available. The controls below use the default keys.
 
 ## Record a call
 
 Get permission from everyone before recording a call or sound check. Allow microphone access for desktop apps in Windows. Open **Settings** to choose your calling app and headset, USB mic or built-in microphone, or leave **Windows default microphone** selected. The recorder uses the selected input throughout that recording.
 
-When the recorder says **Ready**, the microphone and call audio are off, even with the panel or Settings open. Press **F5** to start a call, or choose **Sound check (10 s)** in Settings to see both volume meters and hear a test sample. The recorder opens the selected inputs for preflight and capture, then releases them when the call or check ends. Hiding the panel during a call keeps that recording running.
+When the recorder says **Ready**, the microphone and call audio are off, even with the panel or Settings open. Choose **Start recording** or press **F5** with shortcuts enabled. Choose **Sound check** on the recorder to see both volume meters and hear a test sample. The recorder opens the selected inputs for preflight and capture, then releases them when the call or check ends. Hiding the panel during a call keeps that recording running.
 
 | Recording mode | What goes on the call-audio track |
 | --- | --- |
@@ -50,7 +50,7 @@ The app checks space before recording and periodically while recording. It warns
 
 ## Recordings and transcripts
 
-Choose **Settings > Recent calls** or use the tray menu. Search titles and transcript text, select a call to read it, or click a timestamp to listen from that point. Use headphones. Starting a recording or sound check stops playback. Refresh to see new results. A failed transcript can be retried individually, and unconfirmed calls can be reviewed for recovery.
+Choose **Recent calls** on the recorder or use the tray menu. Search titles and transcript text, select a call to read it, or click a timestamp to listen from that point. Use headphones. Starting a recording or sound check stops playback. Use **Ctrl+F** to focus search, **Ctrl+G** for the next match and **Ctrl+Shift+G** for the previous match. Refresh to see new results. A failed transcript can be retried individually, and unconfirmed calls can be reviewed for recovery.
 
 History reads existing dated folders on demand. Its search index lives in memory. Favorites and display titles live in `.callcapture/library.json` in your archive. Renaming a call keeps its original files and timestamps intact.
 
@@ -60,7 +60,7 @@ Each MKV has a small black video placeholder and three audio tracks in order: th
 
 ### Transcription preferences
 
-Open **Settings > More > Preferences and updates > Transcription**. Changes apply to newly started transcript jobs. Your original recordings and completed transcripts stay as they are.
+Open **Settings > Preferences > Transcription**. Changes apply to newly started transcript jobs. Your original recordings and completed transcripts stay as they are.
 
 - Enable track labels for timestamped **[Mic]** and **[Call audio]** lines. Separate transcription of each input can take longer. People sharing one input share a label. Echo or speakerphone audio can appear on both tracks.
 - Enter up to 400 characters of local vocabulary hints for names, terms or brands. They can influence recognition but do not force spelling. The hints are stored in the local preferences file.
@@ -72,16 +72,16 @@ If a model file is missing or damaged, open PowerShell in the installed folder a
 
 ## Storage and recording quality
 
-Use **Settings > More > Storage** to see app, recording and transcript sizes, free space and an estimate of remaining hours. File sizes are logical sizes before Windows compression. Recording time varies with the source and encoder. A low-space warning appears below 256 MiB. CallCapture blocks new recordings below 16 MiB on the recording or app drive. Always leave space for saving and transcription.
+Use **Settings > Storage** to see app, recording and transcript sizes, free space and an estimate of remaining hours. File sizes are logical sizes before Windows compression. Recording time varies with the source and encoder. A low-space warning appears below 256 MiB. CallCapture blocks new recordings below 16 MiB on the recording or app drive. Always leave space for saving and transcription.
 
 **Quality and location** offers Compact (96 kbps), Standard (128 kbps, default), or High (192 kbps) for each of the three audio tracks. Choose an existing folder above Recordings and Transcripts to switch archives. Quit and reopen the app for either change. Existing files stay where they are. To see earlier calls again, reselect their archive. Keep the archive outside the app folder. If the chosen folder is unavailable, reconnect it before opening CallCapture or confirm use of the original archive for that session.
 
 ### Optional cleanup
 
-Both audio and text start at **Keep forever**. Choose separate periods of 30, 60, 90 or 180 days and use **Preview cleanup**. Only completed, eligible calls appear. Favorites, active jobs, unconfirmed calls, and transcripts flagged for audio review are protected. Recent changes can delay eligibility. Removing just a transcript intentionally leaves an audio-only entry and suppresses automatic regeneration.
+Choose the **Cleanup** tab in Storage. Both audio and text start at **Keep forever**. Choose separate periods of 30, 60, 90 or 180 days and use **Preview cleanup**. Only completed, eligible calls appear. Favorites, active jobs, unconfirmed calls, and transcripts flagged for audio review are protected. Recent changes can delay eligibility. Removing just a transcript intentionally leaves an audio-only entry and suppresses automatic regeneration.
 
 - To recycle once, select rows and confirm the listed files. There is no automatic cleanup unless you explicitly enable it.
-- **Enable daily cleanup** covers all eligible files under those rules, including future matches and unselected rows. CallCapture checks while running and idle after you close Storage. Use **Turn off daily cleanup** to disable it. The rules belong to that archive.
+- **Turn on daily cleanup** covers all eligible files under those rules, including future matches and unselected rows. CallCapture checks while running and idle after you close Storage. Use **Turn off daily cleanup** to disable it. The rules belong to that archive.
 - Cleanup needs a local fixed drive with hard links and a working Windows Recycle Bin. Unsupported or changed files are skipped. Items in the Bin still consume space. Restore items there before Windows empties it. Keep independent backups of important calls.
 
 ## Remove
