@@ -1,6 +1,7 @@
 """Drive only the OBS portable instance configured for this installation."""
 
 import logging
+import shutil
 import time
 from pathlib import Path
 
@@ -17,6 +18,8 @@ SOURCE_WARNINGS = {
     "mic-missing": "The selected microphone disconnected. Your recording continues. Reconnect it or save this call.",
     "output-missing": "The playback device disconnected. Your recording continues. Reconnect it or save this call.",
 }
+MIN_FREE = 16 * 1024**2
+WARN_FREE = 256 * 1024**2
 
 
 class Recorder:
@@ -44,12 +47,19 @@ class Recorder:
         self.checking = False
         self.heard_at = [None, None]
         self.warning = ""
+        self.interrupted = False
+        self.review_tracks = set()
+        self.save_review = ""
+        self.disk_warning = ""
+        self.next_space_check = 0
         self.last_good_mic = self.last_sample = time.monotonic()
+        self.meter_started = self.last_sample
         self.last_read = time.monotonic()
         self.call_seconds = 0
         self.latest_call = None
         self.active_path = self.home / "active.json"
         self.booted = time.monotonic()
+        self.cleanup_pending = True
 
     def attach(self):
         identity = {"recordings": str(self.recordings.resolve()),
@@ -65,6 +75,10 @@ class Recorder:
                 self.process = backend.launch(self.obs_root, self.home)
             self.bound = True
             self.phase = "booting"
+            self.pending = None
+            self.wait_discard = False
+            self.reported = None
+            self.started = None
             self.booted = time.monotonic()
         except Exception as error:
             log.exception("Could not connect to dedicated OBS")
@@ -78,10 +92,45 @@ class Recorder:
         fields = (command, str(int(time.time())), self.microphone_id, wire_mode, token, self.app_id)
         if any(not isinstance(value, str) or any(c in value for c in "\r\n\0") for value in fields):
             raise ValueError("Invalid audio source identifier. Refresh the source list.")
-        atomic_text(self.control / "obs.command",
-                    "\n".join(fields) + "\n")
+        try:
+            atomic_text(self.control / "obs.command", "\n".join(fields) + "\n")
+        except OSError as error:
+            log.exception("Cannot write OBS command %s", command)
+            if command in ("stop", "discard", "discard-check"):
+                raise OSError("Stop failed. Recording may still be running. Check free space and try again.") from error
+            raise OSError("Command failed. Check free space and folder permissions.") from error
         self.pending = command, token, time.monotonic() + 7
         self.command_unconfirmed = False
+
+    def check_space(self, check, *, starting=False):
+        # OBS writes sound checks and control files on the installation volume.
+        # The user's call archive may be on a different volume.
+        folders = (self.home,) if check else (self.recordings, self.home)
+        try:
+            available = min(shutil.disk_usage(folder).free for folder in folders)
+        except OSError as error:
+            if starting:
+                raise OSError("Cannot check storage. Check the recording and app folders.") from error
+            self.disk_warning = "Cannot check storage. Check the recording and app folders."
+        else:
+            if starting and available < MIN_FREE:
+                raise ValueError("Too little disk space to start. Free space on the recording and app drives.")
+            self.disk_warning = ("Low disk space. Save soon or free space on the recording and app drives."
+                                 if available < WARN_FREE else "")
+        self.next_space_check = time.monotonic() + 5
+
+    def save_quality(self, mode):
+        # Preserve actual disconnects even if a source recovered. A normal pause
+        # alone is not evidence that part of the call was lost.
+        tracks = self.review_tracks.copy()
+        if time.monotonic() - self.meter_started >= 8:
+            if self.heard_at[0] is None:
+                tracks.add("microphone")
+            if (self.meter_mode or mode) != "mic" and self.heard_at[1] is None:
+                tracks.add("call audio")
+        if not tracks:
+            return ""
+        return "Check both audio tracks" if len(tracks) > 1 else "Check " + next(iter(tracks))
 
     def dispatch(self, action, mode):
         if self.quitting:
@@ -100,13 +149,21 @@ class Recorder:
             raise ValueError("Wait for OBS to confirm the current action.")
         if action in ("start", "sound-check") and (phase == "idle" or phase.startswith("error:")):
             check = action == "sound-check"
+            self.check_space(check, starting=True)
             self.message("check" if check else "start", mode)
+            if not check:
+                self.interrupted = False
+            self.review_tracks.clear()
+            self.save_review = ""
+            self.warning = self.disk_warning
             self.checking = check
             self.levels = (None, None)
             self.heard_at = [None, None]
             self.phase = "starting"
         elif action == "save" and phase in ("recording", "save delayed"):
             self.message("stop", mode)
+            if not self.checking and phase == "recording":
+                self.save_review = self.save_quality(mode)
             self.phase = "stopping"
         elif action == "discard-check" and self.checking and phase in (
                 "starting", "recording", "stopping", "discard delayed", "save delayed"):
@@ -158,6 +215,7 @@ class Recorder:
         mic, call = self.levels
         health = self.fresh("obs.health")
         if health in SOURCE_WARNINGS:
+            self.review_tracks.add("microphone" if health == "mic-missing" else "call audio")
             self.warning = SOURCE_WARNINGS[health]
             return
         dt = max(0, min(now - self.last_read, 0.6))
@@ -165,6 +223,7 @@ class Recorder:
         if mic is not None:
             self.last_sample = now
         elif now - self.last_sample >= 2:
+            self.review_tracks.add("microphone")
             self.warning = "Microphone signal lost. Check the Windows input."
             self.last_good_mic = now
             self.call_seconds = 0
@@ -179,9 +238,16 @@ class Recorder:
                 self.call_seconds = 0
             self.latest_call = now
             self.call_seconds += dt
-        quiet = (now - self.last_good_mic >= 12
-                 and ((self.meter_mode or mode) == "mic" or self.call_seconds >= 2))
-        self.warning = "Microphone is very quiet. Check your mute switch." if quiet else ""
+        mic_only = (self.meter_mode or mode) == "mic"
+        if now - self.last_good_mic >= 12 and (mic_only or self.call_seconds >= 2):
+            self.warning = "Microphone is very quiet. Check your mute switch."
+        elif not mic_only and self.heard_at[1] is None and now - self.meter_started >= 30:
+            self.warning = ("No audio heard yet. Check both sources." if self.heard_at[0] is None
+                            else "No call audio heard yet. Check the selected source.")
+        elif not mic_only and self.heard_at[1] is not None and now - self.heard_at[1] >= 60:
+            self.warning = "Call audio quiet for a minute. Check the selected source."
+        else:
+            self.warning = ""
 
     def tick(self, mode):
         if not self.bound or self.quitting:
@@ -200,8 +266,11 @@ class Recorder:
             self.heard_at = [None, None]
             self.phase = "connection lost" if self.live_before_dropout else "offline"
             if self.process is not None and self.process.poll() is not None:
+                if self.started is not None and not self.checking:
+                    self.interrupted = True
                 self.bound = False
                 self.pending = None
+                self.wait_discard = False
                 self.phase = "offline"
                 self.notice("OBS closed. Any interrupted recording remains in the recordings folder.")
             return
@@ -221,10 +290,14 @@ class Recorder:
             elif now > deadline:
                 self.pending = None
                 self.command_unconfirmed = True
+                if command == "stop" and not self.checking:
+                    self.interrupted = True
                 self.notice("OBS did not confirm the action. Check the panel before retrying.")
             else:
                 return
         if reported != self.phase and reported.startswith("error:"):
+            if not self.checking and (self.started is not None or "did not confirm a saved recording" in reported):
+                self.interrupted = True
             self.notice(reported.removeprefix("error:").strip())
         self.phase = reported
         if reported in ("starting", "recording", "stopping", "discarding"):
@@ -237,15 +310,29 @@ class Recorder:
                 self.dispatch("discard", mode)
         if reported == "recording":
             if self.started is None:
-                try:
-                    self.started = float(read_json(self.active_path)["start"])
-                except (OSError, KeyError, TypeError, ValueError):
+                # Only restore a previous timer on attaching to an in-flight
+                # call. A failed cleanup must not backdate a fresh recording.
+                if self.cleanup_pending:
+                    try:
+                        self.started = float(read_json(self.active_path)["start"])
+                    except (OSError, KeyError, TypeError, ValueError):
+                        pass
+                self.cleanup_pending = True
+                if self.started is None:
                     self.started = time.time()
-                    write_json(self.active_path, {"start": self.started})
+                    try:
+                        write_json(self.active_path, {"start": self.started})
+                    except OSError:
+                        log.warning("Cannot persist recording timer", exc_info=True)
                 self.last_good_mic = self.last_sample = now
+                self.meter_started = self.last_read = now
                 self.call_seconds = 0
                 self.latest_call = None
             self.meter(now, mode)
+            if now >= self.next_space_check:
+                self.check_space(self.checking)
+            if self.disk_warning:
+                self.warning = (self.disk_warning + " " + self.warning).strip()
         else:
             self.levels = (None, None)
             self.heard_at = [None, None]
@@ -253,4 +340,9 @@ class Recorder:
             self.checking = False
             self.started = self.meter_mode = None
             self.warning = ""
-            self.active_path.unlink(missing_ok=True)
+            if self.cleanup_pending:
+                self.cleanup_pending = False
+                try:
+                    self.active_path.unlink(missing_ok=True)
+                except OSError:
+                    log.warning("Cannot remove previous recording timer", exc_info=True)

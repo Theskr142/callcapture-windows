@@ -50,6 +50,7 @@ class Controller:
         saved_mode = self.settings.get("mode")
         self.mode = saved_mode if saved_mode in ("app", "system", "mic") else "app"
         self.last_notice = ""
+        self.capture_error = ""
         self.archive = Archive(home, data, self.notice)
         fixtures = (options.fixture_mic, options.fixture_call) if options.fixture_mic else None
         self.recorder = Recorder(home, self.archive.recordings, fixtures, self.notice)
@@ -120,6 +121,7 @@ class Controller:
             log.info("%s", text)
             tray = getattr(self, "tray", None)
             if tray and tray.icon.visible and text.startswith(("Transcript ready", "Recording discarded",
+                                                               "Transcript needs review", "Recording needs review",
                                                                "Transcription failed", "Transcription could not")):
                 try:
                     tray.icon.notify(text, "CallCapture")
@@ -132,6 +134,10 @@ class Controller:
             self.dispatch(action)
         except (OSError, RuntimeError, ValueError) as error:
             self.notice(str(error))
+            if action in ("hotkey-toggle", "hotkey-discard", "toggle", "start", "save", "discard",
+                          "sound-check", "discard-check", "reconnect"):
+                self.capture_error = str(error)
+                self.panel.show(activate=False)
 
     def require_idle(self):
         rec = self.recorder
@@ -177,6 +183,7 @@ class Controller:
         self.recorder.app_id = app_id
         self.recorder.microphone_id = mic_id
         self.last_notice = ""
+        self.capture_error = ""
         self.settings.update(mode=self.mode, app_id=self.recorder.app_id,
                              microphone_id=self.recorder.microphone_id)
         write_json(self.settings_path, self.settings)
@@ -191,6 +198,9 @@ class Controller:
             rec.tick(self.mode)
             ready = rec.phase == "idle" or rec.phase.startswith("error:")
             if action == "toggle":
+                if ready and rec.interrupted:
+                    self.save_unconfirmed = True
+                    raise ValueError("Save unconfirmed. Review the interrupted call or click Start for a new one.")
                 action = "save" if rec.phase in ("recording", "save delayed") else "start"
             if action == "discard" and (rec.checking or ready and (self.saw_check or self.check.can_discard)):
                 action = "discard-check"
@@ -214,7 +224,6 @@ class Controller:
             if action in ("start", "sound-check") and ready:
                 self.hide_after_finish = None
                 self.confirm_until = None
-                self.save_unconfirmed = False
                 if shortcut:
                     self.panel.show(activate=False)
                 problem = self.source_problem()
@@ -228,6 +237,9 @@ class Controller:
                 self.earlier_discards = set(self.archive.files("discard"))
                 self.closing_discards = None
             self.recorder.dispatch(action, self.mode)
+            self.capture_error = ""
+            if action == "start":
+                self.save_unconfirmed = False
             if shortcut and action in ("save", "discard", "discard-check"):
                 self.hide_after_finish = "save-check" if action == "save" and rec.checking else action
             if action == "save" and not rec.checking:
@@ -264,6 +276,9 @@ class Controller:
             os.startfile(getattr(self.archive, action))
         elif action == "retry":
             self.archive.retry()
+        elif action == "review-interrupted":
+            self.require_idle()
+            self.archive.review_interrupted(self.window, self.mode)
         elif action == "reconnect":
             if self.recorder.phase not in ("offline", "connection lost", "stop unconfirmed"):
                 raise ValueError("Reconnect is available when the dedicated recorder is offline.")
@@ -271,6 +286,7 @@ class Controller:
                 if backend.running(self.recorder.obs_root):
                     raise ValueError("The dedicated OBS is still running. Check its tray icon first.")
             self.recorder.attach()
+            self.capture_error = ""
         elif action == "quit":
             if self.recorder.shutdown():
                 self.done = True
@@ -307,6 +323,8 @@ class Controller:
         return {**self.catalog, "phase": rec.phase, "mode": rec.meter_mode or self.mode,
                 "app_id": rec.app_id, "microphone_id": rec.microphone_id,
                 "saved_seconds": self.saved_seconds if self.confirm_until is not None else None,
+                "save_review": rec.save_review if self.confirm_until is not None else "",
+                "capture_error": self.capture_error, "interrupted": rec.interrupted,
                 "save_unconfirmed": self.save_unconfirmed, "can_start": not self.source_problem(), "sound_check": rec.checking,
                 "can_replay_check": self.check.sample is not None and not self.check.cleanup_pending,
                 "can_discard_check": self.check.can_discard,
@@ -366,6 +384,7 @@ class Controller:
                 return
         self.hide_after_finish = None
         if action == "save":
+            rec.interrupted = False
             self.confirm_until = time.monotonic() + 3
             return
         if action == "discard-check" and self.check.can_discard:
@@ -385,6 +404,9 @@ class Controller:
             self.recorder.tick(self.mode)
             now = time.monotonic()
             rec = self.recorder
+            if rec.interrupted and not self.save_unconfirmed:
+                self.save_unconfirmed = True
+                self.panel.show(activate=False)
             if now >= self.next_sources and rec.bound:
                 self.catalog = backend.read_sources(rec.control)
                 self.next_sources = now + 0.8

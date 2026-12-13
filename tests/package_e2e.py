@@ -327,15 +327,22 @@ class InstalledPanel:
         temp.write_text(value + "\n", encoding="ascii")
         temp.replace(path)
 
-    def record(self, mode):
-        self.action("mode-" + mode)
-        self.expect_panel(False)
+    def record(self, mode, *, previous_lock=None, back_to_back=False):
+        if previous_lock is None:
+            self.action("mode-" + mode)
+            self.expect_panel(False)
+        else:
+            until(lambda: previous_lock.exists() and self.status().get("worker_pid"), "prior transcription", 45)
+            assert self.status().get("saved_seconds") is not None, "Missed save confirmation"
         pressed = time.monotonic()
         self.press(1)
         until(lambda: is_visible(self.window()), "shortcut to show the recorder window", timeout=3)
         opened = time.monotonic()
         self.phase("recording")
-        print(f"Hidden {self.hotkeys[0]} in {mode} mode: window visible in {opened - pressed:.2f}s,"
+        if previous_lock is not None:
+            assert previous_lock.exists(), "The first worker must overlap capture of the second call"
+            print("PASS recording while the previous call is transcribing", flush=True)
+        print(f"{self.hotkeys[0]} in {mode} mode: window visible in {opened - pressed:.2f}s,"
               f" recording observed in {time.monotonic() - pressed:.2f}s", flush=True)
         self.expect_panel(True, compact=True)
         if mode == "app":
@@ -369,8 +376,11 @@ class InstalledPanel:
         saved = self.status()
         assert saved["panel_visible"] and saved["saved_seconds"] >= 10, saved
         expect_inputs_off(self)
+        if back_to_back:
+            return
         self.expect_panel(False)
         if mode == "app":
+            assert "call audio" in saved["save_review"].lower(), saved
             self.fixture_health("ok")
         print(f"PASS {self.hotkeys[0]} reopens compact, saves and hides to tray; live meters and timer in", mode,
               flush=True)
@@ -643,13 +653,23 @@ def exercise(home, scratch, hotkeys=("F5", "F4")):
         exercise_idle_sources(app, data)
         exercise_sound_check(app, media, data)
         sources = []
-        for mode in ("app", "system", "mic"):
-            app.record(mode)
+        previous = None
+        for mode in ("app", "system", "system", "mic"):
+            first_of_pair = mode == "system" and previous is None
+            app.record(mode, previous_lock=previous.with_suffix(".txt.lock") if previous else None,
+                       back_to_back=first_of_pair)
             mkvs = set((data / "Recordings").glob("*/*.mkv")) - set(sources)
             assert len(mkvs) == 1, mkvs
             source = mkvs.pop()
             sources.append(source)
             target = data / "Transcripts" / source.parent.name / (source.stem + ".txt")
+            if first_of_pair:
+                previous = target
+                continue
+            if previous:
+                until(previous.is_file, "first overlapping transcript", 240)
+                verify(media, sources[-2], previous, mode)
+                previous = None
             if mode == "mic":
                 lock = target.with_suffix(".txt.lock")
                 until(lambda: lock.is_file() and app.status().get("worker_pid"), "real transcript worker lock", 90)
@@ -672,7 +692,7 @@ def exercise(home, scratch, hotkeys=("F5", "F4")):
               "removal of discarded media")
         app.expect_panel(False)
         assert {p: hashlib.sha256(p.read_bytes()).hexdigest() for p in data.rglob("*") if p.is_file()} == original
-        print(f"PASS {app.hotkeys[1]} discards and hides to tray; three saved calls and transcripts still match their hashes",
+        print(f"PASS {app.hotkeys[1]} discards and hides to tray; four saved calls and transcripts still match their hashes",
               flush=True)
         app.stop()
         print("PASS graceful quit; synthetic package end-to-end verified", flush=True)

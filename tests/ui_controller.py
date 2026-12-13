@@ -353,6 +353,8 @@ class ControllerTests(unittest.TestCase):
         controller = Controller.__new__(Controller)
         controller.mode = "mic"
         controller.notice = self.messages.append
+        controller.save_unconfirmed = False
+        controller.capture_error = ""
         controller.confirm_until = None
         controller.hide = Mock()
         controller.panel = Mock(expanded=False)
@@ -365,6 +367,116 @@ class ControllerTests(unittest.TestCase):
         rec.control.mkdir()
         rec.bound = True
         return controller
+
+    def test_interrupted_call_blocks_toggle_until_explicit_start(self):
+        controller = self.shortcut_controller()
+        rec = controller.recorder
+        status = rec.control / "obs.status"
+        status.write_text("recording\n")
+        rec.tick("mic")
+        status.write_text("error: OBS did not confirm a saved recording\n")
+        controller.ui_action("hotkey-toggle")
+        self.assertTrue(rec.interrupted and controller.save_unconfirmed)
+        controller.panel.show.assert_called_with(activate=False)
+        self.assertFalse((rec.control / "obs.command").exists())
+        controller.ui_action("toggle")
+        self.assertFalse((rec.control / "obs.command").exists())
+        controller.ui_action("start")
+        self.assertEqual(rec.pending[0], "start")
+        self.assertFalse(rec.interrupted or controller.save_unconfirmed or controller.capture_error)
+
+    def test_offline_hotkey_and_failed_stop_show_errors(self):
+        controller = self.shortcut_controller()
+        rec = controller.recorder
+        rec.phase, rec.bound = "offline", False
+        controller.ui_action("hotkey-toggle")
+        controller.panel.show.assert_called_once_with(activate=False)
+        self.assertIn("Connect", controller.capture_error)
+        controller.panel.show.reset_mock()
+        rec.bound = True
+        (rec.control / "obs.status").write_text("recording\n")
+        with patch("recorder.atomic_text", side_effect=OSError("no space")), self.assertLogs("callcapture", "ERROR"):
+            controller.ui_action("hotkey-toggle")
+        self.assertIn("Stop failed", controller.capture_error)
+        self.assertEqual(rec.phase, "recording")
+        self.assertIsNone(rec.pending)
+        controller.panel.show.assert_called_once_with(activate=False)
+        controller.ui_action("hotkey-toggle")
+        self.assertEqual(rec.pending[0], "stop")
+        self.assertEqual(controller.capture_error, "")
+
+    def test_unwritable_timer_never_blocks_shortcuts(self):
+        controller = self.shortcut_controller()
+        rec = controller.recorder
+        status = rec.control / "obs.status"
+        status.write_text("idle\n")
+        with patch.object(Path, "unlink", side_effect=PermissionError()), self.assertLogs("callcapture", "WARNING"):
+            rec.tick("mic")
+        controller.dispatch("hotkey-toggle")
+        self.assertEqual(rec.pending[0], "start")
+        status.write_text("recording\n")
+        with patch("recorder.write_json", side_effect=OSError("locked")), self.assertLogs("callcapture", "WARNING"):
+            controller.dispatch("hotkey-toggle")
+        self.assertEqual(rec.pending[0], "stop")
+
+    def test_low_space_blocks_new_recordings_but_keeps_save_available(self):
+        controller = self.shortcut_controller()
+        rec = controller.recorder
+        status = rec.control / "obs.status"
+        status.write_text("idle\n")
+        with patch("recorder.shutil.disk_usage", return_value=Mock(free=1024)):
+            controller.ui_action("hotkey-toggle")
+            self.assertIn("disk space", controller.capture_error)
+            self.assertFalse((rec.control / "obs.command").exists())
+        controller.dispatch("hotkey-toggle")
+        status.write_text("recording\n")
+        rec.next_space_check = 0
+        with patch("recorder.shutil.disk_usage", return_value=Mock(free=1024)) as usage:
+            rec.tick("mic")
+            self.assertIn("Low disk space", rec.warning)
+            calls = usage.call_count
+            controller.dispatch("hotkey-toggle")
+            self.assertEqual(calls, usage.call_count)
+        self.assertEqual(rec.pending[0], "stop")
+
+    def test_silent_caller_and_reconnected_microphone_qualify_saved_audio(self):
+        controller = self.shortcut_controller()
+        controller.mode = "app"
+        rec = controller.recorder
+        status, levels, health = (rec.control / name for name in ("obs.status", "obs.levels", "obs.health"))
+        status.write_text("recording\n")
+        levels.write_text("-1000 -9000 app\n")
+        rec.tick("app")
+        self.assertFalse(rec.warning)
+        rec.meter_started -= 31
+        rec.tick("app")
+        self.assertIn("No call audio", rec.warning)
+        self.assertEqual(rec.save_quality("app"), "Check call audio")
+        health.write_text("mic-missing\n")
+        rec.tick("app")
+        levels.write_text("-1000 -1200 app\n")
+        health.write_text("ok\n")
+        rec.tick("app")
+        self.assertFalse(rec.warning)
+        controller.dispatch("hotkey-toggle")
+        (rec.control / "obs.ack").write_text(rec.pending[1] + "\n")
+        status.write_text("idle\n")
+        rec.tick("app")
+        controller.settle_shortcut()
+        self.assertIsNotNone(controller.confirm_until)
+        self.assertEqual(rec.save_review, "Check microphone")
+        controller.dispatch("hotkey-toggle")
+        self.assertFalse(rec.save_review or rec.review_tracks)
+
+    def test_mic_only_never_warns_about_absent_call_track(self):
+        rec = self.shortcut_controller().recorder
+        (rec.control / "obs.status").write_text("recording\n")
+        (rec.control / "obs.levels").write_text("-1200 -99900 mic-only\n")
+        rec.tick("mic")
+        rec.meter_started -= 90
+        rec.tick("mic")
+        self.assertEqual(rec.warning, "")
+        self.assertFalse(rec.save_quality("mic"))
 
     def test_shortcut_hides_only_after_confirmed_completion_and_respects_reopen(self):
         controller = self.shortcut_controller()

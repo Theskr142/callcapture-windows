@@ -199,8 +199,10 @@ class Panel:
 
         buttons = tk.Frame(root, bg=INK, padx=9, pady=6)
         buttons.pack(fill="x")
+        # Honor the action the user actually saw, even if OBS stopped just
+        # before the click. A stale Save button must never start a new call.
         self.primary = ttk.Button(buttons, text="Start", width=6, style="Start.TButton",
-                                  state="disabled", command=lambda: command("toggle"))
+                                  state="disabled", command=lambda: command("save" if self.primary["text"] == "Save" else "start"))
         self.primary.pack(side="left")
         self.discard = ttk.Button(buttons, text="Discard", width=9, state="disabled",
                                   command=lambda: command("discard"))
@@ -259,6 +261,7 @@ class Panel:
         self.more = ttk.Menubutton(footer, text="More")
         menu = tk.Menu(self.more, tearoff=False)
         for title, action in (("Open recordings", "recordings"), ("Open transcripts", "transcripts"),
+                              ("Review interrupted recordings…", "review-interrupted"),
                               ("Retry transcripts", "retry"), ("Reconnect recorder", "reconnect"),
                               ("Quit CallCapture", "quit")):
             menu.add_command(label=title, command=lambda a=action: command(a))
@@ -352,14 +355,25 @@ class Panel:
         if phase == "idle" and not can_start:
             title = "Choose available sources"
         saved_seconds = state.get("saved_seconds") if phase == "idle" else None
+        save_review = state.get("save_review") if saved_seconds is not None else ""
+        interrupted = ready and state.get("interrupted")
+        error = state.get("capture_error", "")
         if saved_seconds is not None:
             title = "Recording saved"
-        elif state.get("save_unconfirmed") and phase == "idle":
+        elif interrupted or (state.get("save_unconfirmed") and phase == "idle"):
             title = "Save unconfirmed"
+        elif error and ready:
+            title = "Check recorder"
         if phase == "recording" and state["warning"]:
             title += " · Check sources"
         color = RED if phase == "recording" else TEAL if phase == "idle" and can_start else AMBER
-        if state["warning"]:
+        if interrupted:
+            detail = "Open More → Review interrupted recordings. Click Start to begin a new call."
+        elif error:
+            detail = error
+        elif save_review:
+            detail = save_review + ". Some audio may be missing."
+        elif state["warning"]:
             detail = state["warning"]
         elif phase.startswith("error:"):
             detail = phase.partition(":")[2].strip()
@@ -380,6 +394,11 @@ class Panel:
         else:
             detail = ""
         notice = state["last_notice"]
+        review_notice = ready and notice.startswith(("Transcript needs review", "Recording needs review",
+                                                      "Transcription failed", "Transcription could not"))
+        attention = bool(interrupted or error or save_review or state["warning"] or phase.startswith("error:"))
+        if ready and (attention or review_notice):
+            color = AMBER
         can_discard_check = state.get("can_discard_check", state["can_replay_check"])
         if state["worker_pid"] and not notice:
             notice = "Transcribing the saved recording locally…"
@@ -396,12 +415,18 @@ class Panel:
                 summary = f"Mic + {app}"
             else:
                 summary = MODES.get(mode, "")
-            if state["warning"] or phase.startswith("error:"):
+            if interrupted:
+                summary = "Review call or click Start for a new one"
+            elif attention:
                 summary = detail.split(". ", 1)[0]
+            elif review_notice and saved_seconds is None:
+                summary = notice.split(". ", 1)[0]
+            elif phase == "offline":
+                summary = "Settings → More → Reconnect recorder"
             elif ready and not can_start:
                 summary = "Open Settings to choose sources"
-            self.source_summary.configure(text=summary, fg=AMBER if state["warning"] else "#c8d7d9")
-            self.detail.configure(text=detail, fg="#965022" if state["warning"] else MUTED)
+            self.source_summary.configure(text=summary, fg=AMBER if attention or review_notice else "#c8d7d9")
+            self.detail.configure(text=detail, fg="#965022" if attention else MUTED)
             saving = phase in ("recording", "save delayed")
             can_record = ready and can_start
             self.primary.configure(text="Save" if saving and not self.checking else "Start",

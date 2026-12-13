@@ -89,6 +89,7 @@ class Archive:
         self.worker = self.job = None
         self.next_scan = 0
         self.failed_count = 0
+        self.check_interrupted = True
         self.unreadable = set()
         for folder in (self.recordings, self.transcripts, home / "logs"):
             folder.mkdir(parents=True, exist_ok=True)
@@ -121,7 +122,8 @@ class Archive:
         source = marker.with_suffix("")
         target = self.transcripts / source.parent.name / (source.stem + ".txt")
         # Validate the dated path and exclude redirected files or directories.
-        if (not DAY.fullmatch(source.parent.name) or source.suffix.lower() != ".mkv"
+        if (source.parent.parent != self.recordings or not DAY.fullmatch(source.parent.name)
+                or source.suffix.lower() != ".mkv"
                 or any(p.resolve() != p for p in (marker, source, target))):
             raise ValueError("Recording receipt points outside the dated archive")
         return source, target
@@ -154,7 +156,17 @@ class Archive:
         if code == 75:
             self.next_scan = time.monotonic() + 4
         elif code == 0 and target.is_file():
-            self.notice(f"Transcript ready · {target.name}")
+            try:
+                with target.open(encoding="utf-8") as stream:
+                    header = stream.read(2048).splitlines()
+                problem = next((line for line in header if line.startswith(
+                    ("Track check:", "[No speech detected]"))), "")
+            except (OSError, UnicodeError):
+                problem = "Could not check the completed text."
+            if problem:
+                self.notice(f"Transcript needs review · {target.name} · {problem}")
+            else:
+                self.notice(f"Transcript ready · {target.name}")
         elif source.exists():
             atomic_text(source.with_suffix(".mkv.failed"), str(code))
             self.notice("Transcription failed. Audio saved. Choose Retry transcripts to try again.")
@@ -165,8 +177,8 @@ class Archive:
                    "--output", str(target), "--model", str(self.home / "model"), "--mode", mode]
         if app_name:
             command.append("--app-name=" + app_name)
-        target.parent.mkdir(parents=True, exist_ok=True)
         try:
+            target.parent.mkdir(parents=True, exist_ok=True)
             with (self.home / "logs/worker.log").open("ab") as output:
                 self.worker = subprocess.Popen(
                     command, stdin=subprocess.DEVNULL, stdout=output, stderr=subprocess.STDOUT,
@@ -186,7 +198,11 @@ class Archive:
         self.next_scan = time.monotonic() + 2
         if allow_discard:
             self.process_discards()
-        self.failed_count = len(self.files("failed"))
+        self.failed_count = sum(1 for _ in self.retryable())
+        if self.check_interrupted and allow_discard:
+            self.check_interrupted = False
+            if next(self.interrupted(), None):
+                self.notice("Recording needs review. Open Settings → More → Review interrupted recordings.")
         if self.worker is not None:
             return
         for marker in self.pending_receipts():
@@ -206,18 +222,63 @@ class Archive:
             except (OSError, ValueError):
                 self.inspect_error(marker)
 
-    def retry(self):
-        count = 0
+    def retryable(self):
         for marker in self.files("failed"):
             try:
                 source, target = self.paths(marker)
-                if source.is_file() and not target.exists() and source.with_suffix(".mkv.ready").is_file():
-                    marker.unlink()
-                    count += 1
+                ready = source.with_suffix(".mkv.ready")
+                if (marker.is_file() and source.is_file() and not target.exists()
+                        and ready.is_file() and ready.resolve() == ready
+                        and not source.with_suffix(".mkv.discard").exists()):
+                    yield source
             except (OSError, ValueError):
                 self.inspect_error(marker)
+
+    def retry_one(self, source):
+        if source not in self.retryable():
+            raise ValueError("This call has no failed transcript to retry. Refresh the list.")
+        source.with_suffix(".mkv.failed").unlink()
+        self.next_scan = 0
+        self.notice("Queued for retry · " + source.stem)
+
+    def retry(self):
+        count = 0
+        for source in self.retryable():
+            try:
+                source.with_suffix(".mkv.failed").unlink()
+                count += 1
+            except OSError:
+                self.inspect_error(source.with_suffix(".mkv.failed"))
         self.next_scan = 0
         self.notice(f"Queued for retry · {count}")
+
+    def interrupted(self):
+        # Skip finished calls cheaply, even in a large pre-existing archive.
+        for day in self.recordings.iterdir():
+            if not DAY.fullmatch(day.name) or not day.is_dir() or day.resolve() != day:
+                continue
+            with os.scandir(day) as entries:
+                names = {entry.name.lower(): entry.name for entry in entries}
+            for name in sorted(names):
+                if name.endswith(".mkv") and not any(name + suffix in names for suffix in
+                        (".ready", ".discard", ".failed", ".no-transcript", ".recovered")):
+                    source = day / names[name]
+                    try:
+                        _, target = self.paths(source.with_suffix(".mkv.ready"))
+                        if source.is_file() and not target.exists():
+                            yield source
+                    except (OSError, ValueError):
+                        continue
+
+    def recover(self, source, mode):
+        from recovery import recover
+        queued = recover(self, source, mode)
+        self.next_scan = 0
+        self.notice("Recovered for transcription · " + queued.stem)
+
+    def review_interrupted(self, window, mode):
+        from recovery import review
+        review(window, self, mode)
 
     def pause(self):
         if self.worker is not None and self.worker.poll() is None:

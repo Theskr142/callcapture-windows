@@ -49,6 +49,8 @@ $installedPython = Join-Path $appHome 'venv\Scripts\python.exe'
 Check-Native 'Installed dependencies'
 & $installedPython (Join-Path $repo 'tests\ui_controller.py')
 Check-Native 'Controller, receipt and source health regressions'
+& $installedPython (Join-Path $repo 'tests\archive_review.py')
+Check-Native 'Interrupted call review and failed transcript reconciliation'
 & $installedPython (Join-Path $repo 'tests\ui_layout.py')
 Check-Native 'Panel layout, selectors and sound check controls'
 $keyOptions = @()
@@ -58,8 +60,8 @@ Check-Native 'Packaged end-to-end synthetic calls'
 $archiveRoot = Join-Path $session 'archive'
 $savedCalls = @(Get-ChildItem -LiteralPath $archiveRoot -Recurse -File -Filter '*.mkv')
 $transcripts = @(Get-ChildItem -LiteralPath $archiveRoot -Recurse -File -Filter '*.txt')
-if ($savedCalls.Count -ne 3 -or $transcripts.Count -ne 3) {
-    throw 'Expected exactly three saved calls and transcripts after sound check and discard'
+if ($savedCalls.Count -ne 4 -or $transcripts.Count -ne 4) {
+    throw 'Expected four saved calls and transcripts after sound check and discard'
 }
 $before = @($savedCalls + $transcripts | Get-FileHash)
 & $Python -I (Join-Path $appHome 'setup_callcapture.py') remove --yes --home $appHome
