@@ -570,8 +570,8 @@ class Panel:
                 scope = f"Playback device: {state['output_label']}. Notifications and other apps on this device may be recorded."
             self.scope.configure(text=scope)
             check_enabled = saving if self.checking else can_record
-            self.check.configure(text="Finish check" if self.checking else "Sound check (10 s)",
-                                 state="normal" if check_enabled else "disabled")
+            check_label = "Finish check" if self.checking else "New check" if has_check else "Sound check (10 s)"
+            self.check.configure(text=check_label, state="normal" if check_enabled else "disabled")
             self.play.configure(state="normal" if ready and state["can_replay_check"] else "disabled")
             self.refresh.configure(state="normal" if ready else "disabled")
             if notice and (not live or self.checking):

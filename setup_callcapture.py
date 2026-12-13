@@ -667,6 +667,7 @@ def gui(home, operation):
     removing = operation == "remove"
     width = min(root.winfo_pixels("5.1i"), root.winfo_screenwidth() - 100)
     gutter = root.winfo_pixels("0.19i")
+    actions_area = None
 
     def close():
         if busy:
@@ -678,10 +679,17 @@ def gui(home, operation):
     root.bind("<Escape>", lambda event: close())
 
     def page(title, subtitle, symbol):
+        nonlocal actions_area
         for child in root.winfo_children():
             child.destroy()
-        theme.header(root, title, subtitle, icon=symbol).pack(fill="x")
-        body = ttk.Frame(root, padding=gutter)
+        header = theme.header(root, title, subtitle, icon=symbol)
+        header.pack(fill="x")
+        actions_area = ttk.Frame(root)
+        actions_area.pack(side="bottom", fill="x")
+        content = theme.ScrollBody(root, lambda: root.winfo_screenheight() - 100
+                                   - header.winfo_reqheight() - actions_area.winfo_reqheight())
+        content.pack(fill="both", expand=True)
+        body = ttk.Frame(content.body, padding=gutter)
         body.pack(fill="both", expand=True)
         return body
 
@@ -703,9 +711,9 @@ def gui(home, operation):
         field.bind("<Tab>", move)
         return field
 
-    def footer(body, caption, action, *, cancel="Cancel", destructive=False):
-        bar = ttk.Frame(body)
-        bar.pack(fill="x", pady=(gutter, 0))
+    def footer(caption, action, *, cancel="Cancel", destructive=False):
+        bar = ttk.Frame(actions_area)
+        bar.pack(fill="x", padx=gutter, pady=(0, gutter))
         primary = ttk.Button(bar, text=caption, style="Danger.TButton" if destructive else "Start.TButton",
                              command=action)
         primary.pack(side="right")
@@ -765,7 +773,7 @@ def gui(home, operation):
         read_only(body, str(home), 2, "char").pack(fill="x")
         if choices == ["install"]:
             ttk.Checkbutton(body, text="Add a Start menu shortcut", variable=integrated).pack(anchor="w", pady=(12, 0))
-        primary = footer(body, actions[selected.get()], lambda: begin(selected.get(), interrupted),
+        primary = footer(actions[selected.get()], lambda: begin(selected.get(), interrupted),
                          destructive=removing)
 
     def launch():
@@ -781,7 +789,7 @@ def gui(home, operation):
             body = page("CallCapture removed", "Your recordings and transcripts are still available.", "check")
             if note:
                 text(body, note)
-            footer(body, "Close", close, cancel=None)
+            footer("Close", close, cancel=None)
             return
         title = {"install": "Ready to record", "update": "Update complete",
                  "repair": "Repair complete", "rollback": "Previous version restored"}[choice]
@@ -797,7 +805,7 @@ def gui(home, operation):
                  "Get permission before recording.")
         else:
             text(body, "Your settings, shortcuts and saved calls are in place.")
-        footer(body, "Open CallCapture", launch, cancel="Close")
+        footer("Open CallCapture", launch, cancel="Close")
 
     def failed(error):
         nonlocal result
@@ -811,7 +819,7 @@ def gui(home, operation):
         details.configure(yscrollcommand=scrollbar.set)
         scrollbar.pack(side="right", fill="y")
         details.pack(fill="x")
-        footer(body, "Review options", choose, cancel="Close")
+        footer("Review options", choose, cancel="Close")
 
     def begin(choice, interrupted):
         nonlocal busy

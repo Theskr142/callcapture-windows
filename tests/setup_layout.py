@@ -49,12 +49,16 @@ class SetupWindows(unittest.TestCase):
             self.enterContext(patch.object(setup, function))
         self.error = self.enterContext(patch.object(messagebox, "showerror"))
 
-    def screen(self, operation, exercise, scale=1):
+    def screen(self, operation, exercise, scale=1, *, short=False):
         create = tk.Tk
 
         def new_window():
             root = create()
             root.tk.call("tk", "scaling", scale * 96 / 72)
+            if short:
+                root.winfo_screenheight = lambda: 768
+                root.winfo_screenwidth = lambda: 1024
+                root.maxsize(1024, 720)
             return root
 
         def inspect(root):
@@ -63,8 +67,19 @@ class SetupWindows(unittest.TestCase):
                 self.assertLessEqual(root.winfo_reqheight(), 680 * scale)
                 self.assertLessEqual(root.winfo_reqwidth(), 700 * scale)
                 for control in widgets(root, (ttk.Button, ttk.Radiobutton, ttk.Checkbutton)):
-                    self.assertTrue(control.winfo_ismapped())
+                    self.assertTrue(control.winfo_viewable(), (control["text"], scale))
                     self.assertGreaterEqual(control.winfo_width(), control.winfo_reqwidth() - 1)
+                    if isinstance(control, ttk.Button):
+                        top = control.winfo_rooty() - root.winfo_rooty()
+                        self.assertGreaterEqual(top, 0)
+                        self.assertLessEqual(top + control.winfo_reqheight(), root.winfo_height())
+                if short:
+                    self.assertLessEqual(root.winfo_height(), 668)
+                    scroll = next(widgets(root, tk.Canvas))
+                    self.assertLess(scroll.yview()[1], 1)
+                    scroll.yview_moveto(1)
+                    root.update()
+                    self.assertEqual(scroll.yview()[1], 1)
                 exercise(root)
             finally:
                 root.destroy()
@@ -106,6 +121,7 @@ class SetupWindows(unittest.TestCase):
 
         for scale in (1, 1.25, 1.5, 2):
             self.screen("install", maintenance, scale)
+        self.screen("install", maintenance, 2, short=True)
         (self.home / setup.MAINTENANCE / "pending").mkdir()
         self.screen("install", lambda root: self.complete(root, "Recover installation", "Open CallCapture"))
         self.assertEqual(setup.maintain.call_args.args, (self.home, "rollback"))

@@ -238,8 +238,16 @@ class ScrollBody(tk.Frame):
         self.item = self.view.create_window(0, 0, window=self.body, anchor="nw")
         self.body.bind("<Configure>", self.fit)
         self.view.bind("<Configure>", self.fit)
-        self.winfo_toplevel().bind("<MouseWheel>", self.wheel, add="+")
-        self.winfo_toplevel().bind("<FocusIn>", self.reveal, add="+")
+        top = self.winfo_toplevel()
+        wheel = top.bind("<MouseWheel>", self.wheel, add="+")
+        focus = top.bind("<FocusIn>", self.reveal, add="+")
+
+        def detach(event):
+            # Setup replaces a page without closing the containing window.
+            top.unbind("<MouseWheel>", wheel)
+            top.unbind("<FocusIn>", focus)
+
+        self.bind("<Destroy>", detach)
 
     def fit(self, event=None):
         width, height = self.body.winfo_reqwidth(), self.body.winfo_reqheight()

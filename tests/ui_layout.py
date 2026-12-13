@@ -208,6 +208,7 @@ def main():
                     assert button["text"] == "Discard sound check" and not panel.discard.winfo_viewable()
                     button_font = font.Font(root=window, font=ttk.Style(window).lookup(button["style"], "font"))
                     assert button.winfo_width() > button_font.measure(button["text"]), (scale, button.winfo_width())
+                    assert button.winfo_width() >= button.winfo_reqwidth() - 1, (scale, phase, expanded)
                     assert bool(panel.settings_discard_check.winfo_viewable()) == expanded
                     assert bool(panel.compact_discard_check.winfo_viewable()) != expanded
                     if not expanded and phase in ("recording", "idle"):
