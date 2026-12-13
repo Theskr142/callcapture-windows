@@ -1,9 +1,11 @@
 """Guided first use and user-controlled Windows preferences."""
 
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 
+from runtime import validate_location
 from updates import check_for_updates
 from speech import LANGUAGES, multilingual_ready, model_path, validate
 from version import VERSION
@@ -120,9 +122,50 @@ def speech_tab(tabs, app):
     return changes
 
 
-def show_options(app):
+def recording_tab(tabs, app):
+    page = ttk.Frame(tabs, padding=16)
+    tabs.add(page, text="Recording")
+    ttk.Label(page, text="Audio quality per track", font=("Segoe UI", 11, "bold")).pack(anchor="w")
+    rates = {96: "Compact  ·  96 kbps", 128: "Standard  ·  128 kbps", 192: "High  ·  192 kbps"}
+    quality = ttk.Combobox(page, values=list(rates.values()), state="readonly", width=32)
+    bitrate = app.settings.get("bitrate")
+    quality.set(rates.get(bitrate, rates[128]) if type(bitrate) is int else rates[128])
+    quality.pack(fill="x", pady=(6, 12))
+    current = app.archive.recordings.parent
+    saved = app.settings.get("archive_path") or str(current)
+    selected = tk.StringVar(page, value=saved)
+    ttk.Label(page, text="Archive folder", font=("Segoe UI", 11, "bold")).pack(anchor="w")
+    ttk.Label(page, textvariable=selected, wraplength="4i").pack(anchor="w", pady=6)
+
+    def browse():
+        folder = filedialog.askdirectory(parent=page, initialdir=current, mustexist=True,
+                                         title="Choose the folder above Recordings and Transcripts")
+        if folder:
+            selected.set(str(Path(folder).resolve()))
+
+    ttk.Button(page, text="Choose folder…", command=browse).pack(anchor="w")
+    ttk.Label(page, text="Changes apply after you quit and reopen CallCapture. Existing audio and "
+              "transcripts stay where they are. Choose the previous folder to return to that history. "
+              "Switching folders turns off daily cleanup.", wraplength="4i").pack(anchor="w", pady=12)
+    ttk.Label(page, text=f"Currently open\n{current}", wraplength="4i").pack(anchor="w")
+
+    def changes():
+        result = {"bitrate": list(rates)[quality.current()]}
+        if selected.get() != saved:
+            folder = validate_location(app.home, selected.get())
+            if app.archive.worker or app.retention.pending or app.retention.dashboard:
+                raise ValueError("Close Storage and let transcription or cleanup finish before changing folders.")
+            result["archive_path"] = str(folder)
+        return result
+
+    return page, changes
+
+
+def show_options(app, recording=False):
     dialog = _window(app, "options", "CallCapture preferences")
     if dialog is None:
+        if recording:
+            app.tabs.select(app.recording_page)
         return
     body = ttk.Frame(dialog, padding=14)
     body.pack(fill="both", expand=True)
@@ -150,6 +193,10 @@ def show_options(app):
                     state="disabled" if initial is None else "normal").pack(anchor="w", pady=(12, 2))
     ttk.Label(general, text="Opening CallCapture does not begin recording." if initial is not None
               else "Unable to read the Windows Startup folder.").pack(anchor="w")
+    app.tabs = tabs
+    app.recording_page, recording_changes = recording_tab(tabs, app)
+    if recording:
+        tabs.select(app.recording_page)
     speech_changes = speech_tab(tabs, app)
     about = ttk.Frame(tabs, padding=16)
     tabs.add(about, text="About")
@@ -165,6 +212,7 @@ def show_options(app):
         try:
             changes = {} if app.explicit_keys else {"keys": ",".join(k.get() for k in keys)}
             changes.update(speech_changes())
+            changes.update(recording_changes())
             app.save_options(changes)
             if initial is not None and startup.get() != initial:
                 set_startup(app.home, app.archive.recordings.parent, startup.get())

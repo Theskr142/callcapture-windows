@@ -80,6 +80,21 @@ def send_action(home, action):
         response.unlink(missing_ok=True)
 
 
+def validate_location(home, location):
+    """An archive is the folder above Recordings and Transcripts, never the program."""
+    folder = Path(location)
+    if (not folder.is_absolute() or not folder.is_dir() or folder.resolve() != folder
+            or folder.is_relative_to(home) or home.is_relative_to(folder)
+            or folder.name.lower() in ("recordings", "transcripts", ".callcapture")
+            or folder.parent.name.lower() in ("recordings", "transcripts")):
+        raise ValueError("Choose an existing archive folder separate from the app and its dated files.")
+    for name in ("Recordings", "Transcripts", ".callcapture"):
+        child = folder / name
+        if child.resolve() != child or (child.exists() and not child.is_dir()):
+            raise ValueError("The selected archive contains an invalid or redirected folder.")
+    return folder
+
+
 class Archive:
     def __init__(self, home, data, notice):
         self.home = home

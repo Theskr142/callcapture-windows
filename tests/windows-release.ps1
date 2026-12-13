@@ -59,6 +59,8 @@ Check-Native 'Call history, transcript search and playback'
 Check-Native 'Isolated sign-in links and shortcut changes'
 & $installedPython (Join-Path $repo 'tests\speech_checks.py')
 Check-Native 'Local model selection and transcription options'
+& $installedPython (Join-Path $repo 'tests\storage_checks.py') $appHome
+Check-Native 'Storage dashboard and guarded recycling'
 & $installedPython (Join-Path $repo 'tests\ui_layout.py')
 Check-Native 'Panel layout, selectors and sound check controls'
 $keyOptions = @()

@@ -31,6 +31,18 @@ The browser picker was also exercised with **Chrome for Testing 159.0.8154.59**,
 
 The separate `tests/windows_app_hook.py --obs-archive <official-OBS-ZIP>` test verifies the Windows audio capture connection itself. Two silent programs have the same window title and class, but different executable names. The real WASAPI capture plugin reports which process it connected to. The test closes the selected program, checks for a source-loss warning and saves the recording while the other program remains open. A generated microphone signal provides the only sound in this test.
 
+## History, preferences and storage
+
+The package test exercises update, rollback and a second update in its own temporary installation. It uses a temporary Startup directory for shortcut ownership tests and verifies that a failed shortcut change restores the old pair. The guide and preference tabs are checked at four display scales.
+
+History tests rebuild the in-memory index, match transcript text, seek within a synthetic MKV and check favorites, titles and retries. The final Windows speaker call is intercepted. The storage tests simulate supported and unsupported recycling, changes after preview, independent retention, missing favorites and conflict handling. The live Windows Recycle Bin check uses a unique synthetic payload on an ephemeral GitHub-hosted runner only. Local tests never empty or modify the Windows Bin.
+
+## Local speech benchmark
+
+Run `python tests/benchmark_speech.py --input <synthetic-mkv> --media <test-wav-folder> --model <model-directory> --multilingual` using the pinned Python packages with both models installed. Use generated audio from the two-track test. No installation or public upload is part of the benchmark.
+
+A single cold worker run per model on a 17-second synthetic English fixture with track labels and no hints took 4.99 seconds with small.en and 3.35 seconds with base auto detection. Both placed all six expected words on the right input and the maximum difference between transcript and waveform boundaries was 0.38 seconds. This small check includes process and model startup. It does not establish general performance, word error rates, or accuracy in other languages.
+
 ## Live-call checks
 
 App discovery, attachment to a process and recording generated inputs cover different parts of the audio path. Before claiming support for a particular call client, run a consented call in it and record the app version, Windows version and devices used.

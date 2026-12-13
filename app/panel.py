@@ -64,7 +64,7 @@ class Tray:
             item("Open recording panel", "show", True), item("Start / save recording", "toggle"),
             item("Discard recording", "discard"), pystray.Menu.SEPARATOR,
             item("Recent calls", "history"), item("Open recordings", "recordings"), item("Open transcripts", "transcripts"),
-            item("Retry failed transcripts", "retry"), item("Reconnect recorder", "reconnect"),
+            item("Storage", "storage"), item("Retry failed transcripts", "retry"), item("Reconnect recorder", "reconnect"),
             pystray.Menu.SEPARATOR, item("Quit CallCapture", "quit"))
         self.icon = pystray.Icon("CallCapture.Windows", self.icons["busy"], "CallCapture", menu)
         self.status = "busy"
@@ -260,7 +260,8 @@ class Panel:
         footer.pack(fill="x")
         self.more = ttk.Menubutton(footer, text="More")
         menu = tk.Menu(self.more, tearoff=False)
-        for title, action in (("Preferences and updates…", "options"), ("Setup guide…", "guide"),
+        for title, action in (("Preferences and updates…", "options"), ("Storage…", "storage"),
+                              ("Setup guide…", "guide"),
                               ("Open recordings", "recordings"), ("Open transcripts", "transcripts"),
                               ("Review interrupted recordings…", "review-interrupted"),
                               ("Retry transcripts", "retry"), ("Reconnect recorder", "reconnect"),

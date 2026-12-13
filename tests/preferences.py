@@ -10,10 +10,36 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "app"))
 from main import Controller
+from capture import backend
+from runtime import validate_location
 from windows import set_startup, startup_enabled
 
 
 class PreferencesTests(unittest.TestCase):
+    def test_quality_applies_to_all_tracks_without_rewriting_archive(self):
+        with tempfile.TemporaryDirectory() as temp:
+            home = Path(temp).resolve() / "program"
+            obs = home / "obs"
+            (obs / "bin/64bit").mkdir(parents=True)
+            (obs / "bin/64bit/obs64.exe").touch()
+            (obs / ".callcapture-owned").write_text("CallCapture portable OBS v1")
+            archive = home.parent / "old data"
+            (archive / "Recordings").mkdir(parents=True)
+            sample = archive / "Recordings/old.mkv"
+            sample.write_bytes(b"unchanged synthetic sample")
+            self.assertEqual(validate_location(home, archive), archive)
+            for bad in [home, obs, archive / "Recordings", home.parent, home.parent / "unavailable"]:
+                with self.assertRaises(ValueError):
+                    validate_location(home, bad)
+            for bitrate in (96, 128, 192):
+                backend.prepare(obs, home, archive / "Recordings", bitrate=bitrate)
+                ini = (obs / "config/obs-studio/basic/profiles/CallCapture/basic.ini").read_text(encoding="utf-8")
+                for n in (1, 2, 3):
+                    self.assertIn(f"Track{n}Bitrate={bitrate}\n", ini)
+                self.assertEqual(sample.read_bytes(), b"unchanged synthetic sample")
+            with self.assertRaises(ValueError):
+                backend.prepare(obs, home, archive / "Recordings", bitrate=0)
+
     def test_only_owned_sign_in_link(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

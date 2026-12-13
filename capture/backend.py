@@ -60,9 +60,11 @@ def refresh_sources(control):
     _write(Path(control) / "obs.refresh", "refresh\n")
 
 
-def prepare(obs_root, state_root, recordings, *, synthetic=None):
+def prepare(obs_root, state_root, recordings, *, synthetic=None, bitrate=128):
     """Prepare while OBS is stopped. Synthetic WAVs replace *both* live inputs."""
     _dedicated(obs_root, state_root)
+    if type(bitrate) is not int or bitrate not in (96, 128, 192):
+        raise ValueError("Unsupported audio bitrate.")
     root = Path(obs_root).resolve()
     control = Path(state_root).resolve() / "Control"
     recordings = Path(recordings).resolve()
@@ -119,9 +121,9 @@ RecSplitFile=false
 Track1Name=Call mix
 Track2Name=Microphone
 Track3Name=Call audio
-Track1Bitrate=128
-Track2Bitrate=128
-Track3Bitrate=128
+Track1Bitrate={bitrate}
+Track2Bitrate={bitrate}
+Track3Bitrate={bitrate}
 [Video]
 BaseCX=320
 BaseCY=180

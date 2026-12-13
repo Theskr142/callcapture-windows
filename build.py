@@ -18,6 +18,7 @@ FILES = (
     "app/history.py", "app/library.py", "app/playback.py",
     "app/options.py", "app/updates.py", "app/version.py",
     "app/speech.py",
+    "app/storage.py", "app/storage_ui.py", "app/recycle.py",
     "capture/__init__.py", "capture/backend.py", "capture/obs_control.lua",
     "capture/meter_bridge.dll", "capture/meter_bridge.c", "capture/build-bridge.ps1", "capture/MINGW-NOTICE.txt",
 )

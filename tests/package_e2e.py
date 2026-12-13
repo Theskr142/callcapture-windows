@@ -427,7 +427,7 @@ def exercise_live_picker(app):
     # This check only enumerates windows. Keep its selected microphone synthetic as well.
     (app.home / "preferences.json").write_text(json.dumps({
         "mode": "app", "microphone_id": "unavailable-qa-microphone", "app_id": "",
-        "track_labels": True, "vocabulary": "telephone, microphone",
+        "track_labels": True, "vocabulary": "telephone, microphone", "bitrate": 96,
     }), encoding="utf-8")
     app.start(fixtures=False)
     app.hide_to_tray()
@@ -637,6 +637,10 @@ def exercise(home, scratch, hotkeys=("F5", "F4")):
         exercise_live_picker(app)
         app.start()
         assert app.action("status")["instance"] == app.instance
+        profile = (home / "obs/config/obs-studio/basic/profiles/CallCapture/basic.ini").read_text(encoding="utf-8")
+        assert all(f"Track{k}Bitrate=96" in profile for k in range(1, 4))
+        assert not (home / "retention.json").exists()
+        print("PASS compact audio profile on all three tracks, daily cleanup off", flush=True)
         assert app.status()["tray_visible"]
         app.hide_to_tray()
         measure_hidden_idle(app)

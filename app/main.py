@@ -11,7 +11,8 @@ import sys
 import time
 import uuid
 
-from runtime import Archive, read_json, send_action, write_json
+from runtime import Archive, read_json, send_action, validate_location, write_json
+from storage import Retention
 from soundcheck import SoundCheck
 from windows import bind_taskbar_relaunch, documents, Hotkeys, Instance, parse_hotkeys, set_app_identity
 
@@ -55,6 +56,10 @@ class Controller:
         self.history = None
         fixtures = (options.fixture_mic, options.fixture_call) if options.fixture_mic else None
         self.recorder = Recorder(home, self.archive.recordings, fixtures, self.notice)
+        bitrate = self.settings.get("bitrate")
+        if type(bitrate) is int and bitrate in (96, 128, 192):
+            self.recorder.bitrate = bitrate
+        self.retention = Retention(self.archive, self.can_clean)
         legacy_app = "firefox.exe" if saved_mode == "browser" else ""
         for field, fallback in (("app_id", legacy_app), ("microphone_id", "default")):
             saved = self.settings.get(field)
@@ -147,6 +152,8 @@ class Controller:
                 self.set_hotkeys(enabled)
                 if enabled and not self.hotkeys:
                     raise ValueError(self.last_notice)
+            if "archive_path" in changes and self.retention.policy:
+                self.retention.disable()
             write_json(self.settings_path, {**self.settings, **changes})
         except (ValueError, RuntimeError, OSError):
             if switch:
@@ -170,6 +177,12 @@ class Controller:
         rec = self.recorder
         if rec.pending or rec.quitting or (rec.phase != "idle" and not rec.phase.startswith("error:")):
             raise ValueError("Change sources or play a sound check when the recorder is ready.")
+
+    def can_clean(self):
+        rec = self.recorder
+        return (rec.phase == "idle" and not rec.pending and not rec.checking and not rec.quitting
+                and not self.done and not self.check.playing and not self.check.can_discard
+                and not self.archive.worker and not (self.history and self.history.playing))
 
     def source_problem(self):
         if self.mode not in self.catalog["modes"]:
@@ -303,6 +316,11 @@ class Controller:
             if not self.explicit_keys:
                 self.settings["hotkeys"] = bool(self.hotkeys)
                 write_json(self.settings_path, self.settings)
+        elif action == "storage":
+            from storage_ui import show_storage
+            from options import show_options
+            show_storage(self.window, self.retention, self.recorder.bitrate,
+                         settings=lambda: show_options(self, recording=True))
         elif action in ("options", "guide"):
             from options import show_options, show_guide
             if action == "guide":
@@ -483,6 +501,7 @@ class Controller:
                 self.quit_check = now + 0.5
             if not self.recorder.quitting and not self.done:
                 self.archive.tick(self.recorder.phase in ("idle", "offline") or self.recorder.phase.startswith("error:"))
+                self.retention.tick()
             self.settle_shortcut()
             state = self.state()
             changed = state != self.last_state
@@ -507,6 +526,7 @@ class Controller:
 
     def close(self):
         try:
+            self.retention.close()
             if self.history:
                 self.history.close()
             self.archive.pause()
@@ -570,6 +590,22 @@ def main():
         set_app_identity()
         window = tk.Tk()
         window.withdraw()  # Let Panel.show position the initial window before it becomes visible.
+        if not args.fixture_mic:
+            try:
+                prefs = read_json(home / "preferences.json")
+            except (OSError, ValueError):
+                prefs = {}
+            if isinstance(prefs, dict) and prefs.get("archive_path"):
+                try:
+                    data = validate_location(home, prefs["archive_path"])
+                except (OSError, ValueError, TypeError):
+                    from tkinter import messagebox
+                    if not messagebox.askyesno("Archive unavailable",
+                            "Reconnect your archive and restart CallCapture, or open the original archive "
+                            "for this session only.\n\nOpen the original archive?\n" + str(data),
+                            default="no", parent=window):
+                        window.destroy()
+                        return
         clear_taskbar = bind_taskbar_relaunch(window)
         app = None
         try:

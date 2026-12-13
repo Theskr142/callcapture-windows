@@ -28,6 +28,7 @@ class Recorder:
         self.obs_root = home / "obs"
         self.control = home / "Control"
         self.recordings = recordings
+        self.bitrate = 128
         self.fixtures = fixtures
         self.notice = notice
         self.phase = "booting"
@@ -64,13 +65,16 @@ class Recorder:
     def attach(self):
         identity = {"recordings": str(self.recordings.resolve()),
                     "fixtures": [str(p.resolve()) for p in self.fixtures] if self.fixtures else []}
+        if self.bitrate != 128:
+            identity["bitrate"] = self.bitrate
         path = self.home / "capture-session.json"
         try:
             if backend.running(self.obs_root):
                 if not path.exists() or read_json(path) != identity:
                     raise ValueError("The dedicated OBS is already using a different capture configuration.")
             else:
-                backend.prepare(self.obs_root, self.home, self.recordings, synthetic=self.fixtures)
+                backend.prepare(self.obs_root, self.home, self.recordings, synthetic=self.fixtures,
+                                bitrate=self.bitrate)
                 write_json(path, identity)
                 self.process = backend.launch(self.obs_root, self.home)
             self.bound = True
