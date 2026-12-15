@@ -57,9 +57,7 @@ class SoundCheck:
             winsound.PlaySound(None, 0)
             self.playing = False
 
-    def clear(self):
-        self.cleanup_pending = True
-        self.stop_playback()
+    def _files(self):
         self.verify_folder()
         if self.folder.is_dir():
             for path in self.folder.iterdir():
@@ -67,8 +65,20 @@ class SoundCheck:
                     path.name == "Playback.wav" or path.match("Playback-*.wav") or path.match("Check-*.mkv")
                     or path.match("Check-*.mkv.check") or path.match("Check-*.mkv.discard")
                 ):
-                    if not delete_when_closed(path):
-                        raise OSError("The previous sound check is still open. Close it and try again.")
+                    yield path
+
+    def failed(self):
+        # A closed sample without a completion receipt is never playable.
+        # Keep Discard available only if the check actually left files.
+        self.sample = None
+        self.cleanup_pending = any(self._files())
+
+    def clear(self):
+        self.cleanup_pending = True
+        self.stop_playback()
+        for path in self._files():
+            if not delete_when_closed(path):
+                raise OSError("The previous sound check is still open. Close it and try again.")
         self.sample = None
         self.cleanup_pending = False
 

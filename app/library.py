@@ -5,7 +5,7 @@ from pathlib import Path
 import re
 import sqlite3
 
-from runtime import DAY, read_json, write_json
+from runtime import DAY, read_completion, read_json, write_json
 from windows import Instance
 
 
@@ -64,6 +64,30 @@ def timestamp(line):
     return None
 
 
+def match_spans(text, query):
+    """Find the index's case-insensitive matches in the original displayed text."""
+    needle = query.strip().casefold()
+    if not needle:
+        return
+    folded = text.casefold()
+    # Most folds preserve string length. For expansions such as ß -> ss,
+    # translate both ends back to the original characters before highlighting.
+    positions = None
+    if len(folded) != len(text):
+        positions = [i for i, char in enumerate(text) for _ in char.casefold()]
+    cursor = 0
+    while (found := folded.find(needle, cursor)) >= 0:
+        cursor = found + len(needle)
+        if positions is None:
+            yield found, cursor
+        else:
+            last = positions[cursor - 1]
+            yield positions[found], last + 1
+            # A one-letter search should visit an expanded character only once.
+            while cursor < len(positions) and positions[cursor] == last:
+                cursor += 1
+
+
 @dataclass(frozen=True)
 class Call:
     key: str
@@ -116,11 +140,21 @@ def call_status(source, transcript, text, active):
         return "Audio only"
     if source.with_suffix(".mkv.recovered").exists():
         return "Original"
-    if not source.with_suffix(".mkv.ready").exists():
+    ready = source.with_suffix(".mkv.ready")
+    failed = source.with_suffix(".mkv.failed")
+    if not ready.exists():
+        # These markers also exclude an MKV from Archive.interrupted().
+        if failed.exists() or any(source.with_suffix(tag).exists() for tag in (".mkv.no-audio", ".mkv.recycled")):
+            return "Check files"
         return "Unconfirmed"
-    if source.with_suffix(".mkv.failed").exists():
-        return "Failed"
-    return "Queued"
+    try:
+        read_completion(checked_path(ready))
+        if failed.exists():
+            checked_path(failed)
+            return "Failed"
+        return "Queued"
+    except (OSError, ValueError):
+        return "Check files"
 
 
 class Library:

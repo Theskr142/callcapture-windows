@@ -85,11 +85,16 @@ class LibraryTests(unittest.TestCase):
         self.audio.unlink()
         for stem, markers in {"Keep": ["no-transcript"], "Discard": ["discard"],
                               "Waiting": ["ready"], "Interrupted": [], "Original": ["recovered"],
-                              "Retry": ["failed", "ready"], "Other": ["failed", "ready"]}.items():
+                              "Retry": ["failed", "ready"], "Other": ["failed", "ready"],
+                              "Unexpected": ["no-audio"], "Restored": ["recycled"]}.items():
             path = self.folder / (stem + ".mkv")
             path.touch()
             for suffix in markers:
-                path.with_suffix(".mkv." + suffix).touch()
+                marker = path.with_suffix(".mkv." + suffix)
+                if suffix == "ready":
+                    marker.write_text("OBS stopped\nmic-only\n")
+                else:
+                    marker.touch()
         library = self.index()
         calls = {call.label: call for call in library.search()}
         self.assertNotIn("Discard", calls)
@@ -99,10 +104,61 @@ class LibraryTests(unittest.TestCase):
         self.assertEqual(calls["Interrupted"].status, "Unconfirmed")
         self.assertEqual(calls["Waiting"].status, "Queued")
         self.assertEqual(calls["Retry"].status, "Failed")
+        self.assertEqual(calls["Unexpected"].status, "Check files")
+        self.assertEqual(calls["Restored"].status, "Check files")
         self.archive.retry_one(calls["Retry"].source)
         library.scan(calls["Retry"].source)
         self.assertEqual(library.search("Retry")[0].status, "Transcribing")
         self.assertEqual(library.search("Other")[0].status, "Failed")
+
+    def test_broken_save_information_offers_neither_retry_nor_recovery(self):
+        import tkinter as tk
+        import history
+
+        generate(self.audio)
+        original = self.audio.read_bytes()
+        self.target.unlink()
+        ready = self.audio.with_suffix(".mkv.ready")
+        failed = self.audio.with_suffix(".mkv.failed")
+        ready.write_text("OBS stopped\n")
+        library = self.index()
+        self.assertEqual(library.calls[self.key].status, "Check files")
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        view = history.History(root, self.archive, Mock())
+        self.addCleanup(view.close)
+        view.show()
+
+        def until(status):
+            deadline = time.monotonic() + 6
+            while time.monotonic() < deadline:
+                root.update()
+                if view.selected and view.selected.status == status and view.count["text"] == "1":
+                    return
+                time.sleep(.015)
+            self.fail(f"Expected {status}, got {view.selected!r}")
+
+        until("Check files")
+        self.assertIn("Refresh", view.text.get("1.0", "end"))
+        self.assertFalse(view.action.winfo_ismapped())
+        ready.unlink()
+        failed.write_text("1")
+        library.scan()
+        self.assertEqual(library.calls[self.key].status, "Check files")
+        view.refresh()
+        until("Check files")
+        self.assertFalse(view.action.winfo_ismapped())
+        self.assertEqual(list(self.archive.interrupted()), [])
+        self.assertFalse(ready.exists())
+        self.assertEqual(failed.read_text(), "1")
+        ready.write_text("OBS stopped\nmic-only\n")
+        view.refresh()
+        until("Failed")
+        self.assertTrue(view.action.winfo_ismapped())
+        view.action.invoke()
+        until("Queued")
+        self.assertEqual(self.audio.read_bytes(), original)
 
     def test_invalid_and_redirected_favorites_fail_closed(self):
         from _winapi import CreateJunction
@@ -261,6 +317,74 @@ class LibraryTests(unittest.TestCase):
         self.assertFalse(view.favorites.get())
         self.assertFalse(view.query.get())
         self.assertEqual(self.target.read_bytes(), original)
+
+    def test_casefolded_search_highlights_original_transcript_spans(self):
+        import tkinter as tk
+        import history
+
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        view = history.History(root, self.archive, Mock())
+        self.addCleanup(view.close)
+        self.target.write_text("[00:00:01.000 to 00:00:03.000] Straße in Köln\n"
+                               "[00:00:03.000 to 00:00:04.000] 📞 STRASSE Straße\n", encoding="utf-8")
+        index = self.index()
+        view.show()
+        view.selected = index.calls[self.key]
+        for query, expected in (("STRASSE", ["Straße", "STRASSE", "Straße"]),
+                                ("Straße", ["Straße", "STRASSE", "Straße"]),
+                                ("KÖLN", ["Köln"]), ("in", ["in"]), ("CALIFORNIA", [])):
+            with self.subTest(query=query):
+                self.assertEqual(len(index.search(query)), int(bool(expected)))
+                view.query.set(query)
+                view.write_body(index.body(self.key))
+                self.assertEqual([view.text.get(a, b) for a, b in view.hits], expected)
+                if expected:
+                    view.find_match(-1)
+                    self.assertEqual(view.hit, len(expected) - 1)
+                    self.assertEqual(view.text.get(*view.text.tag_ranges("focus_match")), expected[-1])
+                    view.find_match(1)
+                    self.assertEqual(view.hit, 0)
+
+    def test_rename_follows_call_key_across_transcription_but_never_changes_another_call(self):
+        import tkinter as tk
+        import history
+
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        self.target.unlink()
+        self.audio.with_suffix(".mkv.ready").write_text("OBS stopped\nmic-only\n")
+        index = self.index()
+        index.scan(self.audio)
+        view = history.History(root, self.archive, Mock())
+        self.addCleanup(view.close)
+        view.show()
+        view.populate(index.search())
+        self.assertEqual(view.selected.status, "Transcribing")
+
+        def complete(*_):
+            self.target.write_text("Ready")
+            index.scan()
+            view.populate(index.search())
+            self.assertEqual(view.selected.status, "Complete")
+            return Mock(result="Friday appointment")
+
+        with patch("history.RenameCall", side_effect=complete):
+            view.rename()
+        self.assertEqual(read_metadata(self.archive.recordings.parent)[self.key]["title"], "Friday appointment")
+
+        def change_selection(*_):
+            (self.texts / "Other.txt").write_text("Another call")
+            index.scan()
+            view.populate(index.search("Another call"))
+            return Mock(result="Wrong call")
+
+        with patch("history.RenameCall", side_effect=change_selection):
+            view.rename()
+        self.assertNotEqual(view.selected.key, self.key)
+        self.assertEqual(read_metadata(self.archive.recordings.parent), {self.key: {"title": "Friday appointment"}})
 
     def test_recovery_mode_requires_selection_and_rename_only_changes_display(self):
         import tkinter as tk

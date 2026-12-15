@@ -8,7 +8,7 @@ from threading import Event, Thread
 import tkinter as tk
 from tkinter import font, messagebox, simpledialog, ttk
 
-from library import Library, STAMP, checked_path, set_metadata, timestamp
+from library import Library, STAMP, checked_path, match_spans, set_metadata, timestamp
 from panel import MODES
 from playback import Playback, duration
 from theme import ACCENT, DANGER, INK, LINE, MUTED, PAPER, SOFT, WHITE, configure, header, icon
@@ -64,10 +64,11 @@ def serve(archive, requests, results, closed):
 
 
 class History:
-    def __init__(self, parent, archive, require_idle):
+    def __init__(self, parent, archive, require_idle, in_call=lambda: False):
         self.parent = parent
         self.archive = archive
         self.require_idle = require_idle
+        self.in_call = in_call
         self.window = self.player = None
 
     def show(self):
@@ -299,6 +300,7 @@ class History:
             return
         self.count.configure(text="Reading calls…")
         self.worker = self.archive.job[0] if self.archive.job else None
+        self.recording = self.in_call()
         self.requests.put(("scan", self.worker))
         self.search()
 
@@ -316,6 +318,8 @@ class History:
         self.requests.put(("search", self.revision, self.query.get(), self.favorites.get()))
 
     def poll(self):
+        if self.recording != self.in_call() or self.worker != (self.archive.job[0] if self.archive.job else None):
+            self.refresh()
         while True:
             try:
                 event, *payload = self.results.get_nowait()
@@ -348,18 +352,21 @@ class History:
                 self.stop_playback()
                 self.position = 0
                 self.update_clock()
-        if self.worker != (self.archive.job[0] if self.archive.job else None):
-            self.refresh()
         self.timer = self.window.after(100 if self.player else 250, self.poll)
 
     def populate(self, calls):
+        if self.in_call():
+            # A new, unmarked MKV may still be open in OBS. Only show
+            # interruptions that were already identified before this call.
+            calls = [call for call in calls if call.status != "Unconfirmed"
+                     or call.source in self.archive.known_interruptions]
         previous = self.selected.key if self.selected else None
         self.calls = {item.key: item for item in calls}
         self.count.configure(text=f"{len(calls):,}")
         self.listing.delete(*self.listing.get_children())
         for row, call in enumerate(calls):
             label = ("★  " if call.favorite else "") + (call.title or call_date(call))
-            needs_review = call.status in ("Failed", "Check audio", "Unconfirmed", "Unreadable")
+            needs_review = call.status in ("Failed", "Check audio", "Check files", "Unconfirmed", "Unreadable")
             tags = ("stripe",) if row % 2 else ()
             self.listing.insert("", "end", iid=call.key, values=("  " + label, call.status + "  "),
                                 tags=tags + (("review",) if needs_review else ()))
@@ -414,7 +421,7 @@ class History:
         self.action.pack_forget()
         if call.transcript:
             self.open_text.pack(side="right")
-        elif call.status in ("Unconfirmed", "Failed"):
+        elif call.status == "Failed" or (call.status == "Unconfirmed" and not self.in_call()):
             recover = call.status == "Unconfirmed"
             self.action.configure(text=" Recover call…" if recover else " Retry transcript",
                                   image=icon(self.window, "recover" if recover else "retry", 16))
@@ -458,6 +465,9 @@ class History:
         self.cues = sorted((seconds, index) for index, seconds in self.links.items())
         if self.selected and not body:
             messages = {"Unconfirmed": "Review the audio before recovering this recording.",
+                        "Check files": "Save information is missing or inconsistent. Keep the recording. "
+                                       "Check its .mkv.ready file and other matching files against a backup. "
+                                       "Choose Refresh after repair.",
                         "Failed": "Transcription failed. The recording is available to play.",
                         "Queued": "Waiting to transcribe this recording.",
                         "Transcribing": "Transcribing this recording locally…",
@@ -470,11 +480,15 @@ class History:
         self.hit = -1
         query = self.query.get().strip()
         if body and query:
-            start = "1.0"
-            while found := self.text.search(query, start, stopindex="end", nocase=True):
-                start = f"{found}+{len(query)}c"
-                self.text.tag_add("match", found, start)
-                self.hits.append((found, start))
+            # Search the rendered text, whose timestamps differ from the TXT.
+            # Advance relative to the previous hit, including across lines.
+            previous, cursor = 0, "1.0"
+            for start, end in match_spans(self.text.get("1.0", "end-1c"), query):
+                first = self.text.index(f"{cursor}+{start - previous}c")
+                cursor = self.text.index(f"{first}+{end - start}c")
+                self.text.tag_add("match", first, cursor)
+                self.hits.append((first, cursor))
+                previous = end
             if self.hits:
                 self.matches.pack(side="right")
                 self.find_match(1)
@@ -507,7 +521,9 @@ class History:
         call = self.selected
         if call:
             title = RenameCall(self.window, call).result
-            if title is not None and call == self.selected:
+            # A worker may finish while the modal dialog is open. The same
+            # archive key then has a different status and transcript path.
+            if title is not None and self.selected and call.key == self.selected.key:
                 self.save_fields(title=title.strip())
 
     def open_transcript(self):

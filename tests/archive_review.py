@@ -70,6 +70,63 @@ class ReviewTests(unittest.TestCase):
         self.archive.finish_worker()
         self.assertIn("microphone", self.notice.call_args.args[0])
 
+    def test_busy_output_defers_only_its_call_and_retries_after_release(self):
+        from worker import Busy, output_lock
+
+        later = self.source.with_name("Call-08-20-00.mkv")
+        later.write_bytes(b"later")
+        self.ready.write_text("OBS stopped\nmic-only\n")
+        later.with_suffix(".mkv.ready").write_text("OBS stopped\nmic-only\n")
+        other = self.target.with_name(later.stem + ".txt")
+        attempts = []
+
+        def run(source, target, mode):
+            attempts.append(source)
+            self.assertIsNone(self.archive.worker)
+            self.archive.job = source, target
+            self.archive.worker = Mock()
+            try:
+                with output_lock(target):
+                    target.write_bytes(source.read_bytes())
+            except Busy:
+                self.archive.worker.poll.return_value = 75
+            else:
+                self.archive.worker.poll.return_value = 0
+
+        with patch.object(self.archive, "start_worker", side_effect=run), \
+                patch("runtime.time.monotonic", return_value=100) as now:
+            with output_lock(self.target):
+                self.archive.tick(True)
+                self.archive.tick(True)
+                now.return_value += 2
+                self.archive.tick(True)
+                self.assertEqual(attempts, [self.source, later])
+                self.assertEqual(other.read_bytes(), b"later")
+                self.assertFalse(self.target.exists() or self.failed.exists())
+            now.return_value += 4
+            self.archive.tick(True)
+            self.archive.tick(True)
+        self.assertEqual(attempts, [self.source, later, self.source])
+        self.assertEqual(self.target.read_bytes(), b"synthetic")
+        self.assertFalse(self.failed.exists())
+
+    def test_invalid_completion_cannot_be_retried_until_repaired(self):
+        self.failed.write_text("1")
+        for content in (b"OBS stopped\n", b"OBS stopped\nother\n", b"OBS stopped\nsystem\nunexpected\n",
+                        b"OBS stopped\napp\n" + b"x" * 261, b"\xff"):
+            with self.subTest(content=content[:25]):
+                self.ready.write_bytes(content)
+                with patch("runtime.log.exception"):
+                    self.assertEqual(list(self.archive.retryable()), [])
+                    self.archive.retry()
+                self.assertEqual(self.failed.read_text(), "1")
+                self.assertEqual(self.ready.read_bytes(), content)
+        self.ready.write_text("OBS stopped\napp\none.exe\n")
+        self.archive.retry_one(self.source)
+        with patch.object(self.archive, "start_worker") as start:
+            self.archive.tick(True)
+        start.assert_called_once_with(self.source, self.target, "app", "one.exe")
+
 
 if __name__ == "__main__":
     unittest.main()

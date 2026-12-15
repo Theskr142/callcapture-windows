@@ -123,7 +123,7 @@ def speech_tab(tabs, app):
     def update_status():
         ready = multilingual_ready(app.home)
         status.set("Multilingual model installed" if ready else "Optional download · 148 MB")
-        download.configure(text=" Verify or repair" if ready else " Download model", state="normal")
+        download.configure(text=" Verify or repair" if ready else " Download multilingual model", state="normal")
 
     def monitor():
         if not app.model_download.done():
@@ -225,8 +225,7 @@ def show_options(app, recording=False):
     tabs.enable_traversal()
     general = _page(tabs, "General").body
     _heading(general, "keyboard", "Keyboard shortcuts")
-    original = app.panel.keys.get()
-    enabled = tk.BooleanVar(dialog, value=original)
+    enabled = tk.BooleanVar(dialog, value=app.panel.keys.get())
     app.shortcut_choice = ttk.Checkbutton(general, text="Enable global shortcuts", variable=enabled,
                                          state="disabled" if app.explicit_keys else "normal")
     app.shortcut_choice.pack(anchor="w")
@@ -309,9 +308,10 @@ def show_options(app, recording=False):
 
     def save():
         try:
-            changes = {} if app.explicit_keys else {"keys": ",".join(k.get() for k in keys)}
-            if not app.explicit_keys and enabled.get() != original:
-                changes["hotkeys"] = enabled.get()
+            # A registration conflict can leave the checkbox off even though
+            # the previous pair was enabled in the saved preferences.
+            changes = {} if app.explicit_keys else {
+                "keys": ",".join(k.get() for k in keys), "hotkeys": enabled.get()}
             changes.update(speech_changes())
             changes.update(recording_changes())
             app.save_options(changes)

@@ -70,7 +70,8 @@ class Tray:
             status = "recording"
         elif phase in ("booting", "starting", "stopping", "discarding", "closing"):
             status = "busy"
-        elif phase != "idle" or not state["can_start"]:
+        elif (phase != "idle" or not state["can_start"] or state.get("interrupted")
+              or state.get("save_unconfirmed") or state.get("capture_error")):
             status = "attention"
         elif state["worker_pid"]:
             status = "busy"
@@ -411,7 +412,7 @@ class Panel:
         if minimized:
             self.place()
 
-    def update(self, state):
+    def update(self, state, *, force=False):
         phase = state["phase"]
         titles = {"idle": "Ready to record", "recording": "●  Recording", "booting": "Connecting to OBS",
                   "starting": "Checking sources", "stopping": "Saving recording",
@@ -446,6 +447,8 @@ class Panel:
         color = RED if phase == "recording" else MINT if phase == "idle" and can_start else AMBER
         if interrupted:
             detail = "Open More → Review interrupted recordings. Click Start to begin a new call."
+            if error.startswith("Discard unconfirmed."):
+                detail = "Discard unconfirmed. " + detail
         elif error:
             detail = error
         elif save_review:
@@ -460,7 +463,9 @@ class Panel:
             detail += " The check stops after 10 seconds."
         elif phase == "starting":
             detail = "Wait for Recording before speaking."
-        elif phase in ("offline", "connection lost", "stop unconfirmed"):
+        elif phase in ("connection lost", "stop unconfirmed"):
+            detail = "Recording may still be running. Check the dedicated OBS recorder before reconnecting."
+        elif phase == "offline":
             detail = "Check the dedicated OBS recorder. Use More → Reconnect recorder after it closes."
         elif ready and not can_start:
             detail = {"app": "Open your calling app, connect your microphone, then refresh the sources.",
@@ -473,7 +478,8 @@ class Panel:
         notice = state["last_notice"]
         review_notice = ready and notice.startswith(("Transcript needs review", "Recording needs review",
                                                       "Transcription failed", "Transcription could not"))
-        attention = bool(interrupted or error or save_review or state["warning"] or phase.startswith("error:"))
+        attention = bool(interrupted or error or save_review or state["warning"] or phase.startswith("error:")
+                         or phase in ("connection lost", "stop unconfirmed"))
         if ready and (attention or review_notice):
             color = AMBER
         can_discard_check = state.get("can_discard_check", state["can_replay_check"])
@@ -485,10 +491,11 @@ class Panel:
             notice = "Transcribing the saved recording locally…"
         elif not notice and state["failed_count"]:
             notice = f"{state['failed_count']} failed transcript(s). Use More → Retry transcripts."
-        key = (phase, title, mode, detail, notice, tuple(state["hotkeys"]), color, state["modes"],
+        previous = state.get("previous_discard") if phase in ("starting", "recording") else ""
+        key = (phase, title, mode, detail, notice, previous, tuple(state["hotkeys"]), color, state["modes"],
                state["apps"], state["app_id"], state["microphones"], state["microphone_id"], self.checking,
                can_start, state["can_replay_check"], can_discard_check, state.get("output_label"))
-        if self.render_key != key:
+        if force or self.render_key != key:
             self.keys.set(bool(state["hotkeys"]))
             self.update_shortcut()
             self.status.configure(text=title.removeprefix("●  "), fg=color)
@@ -527,6 +534,8 @@ class Panel:
             alert = ""
             if attention and detail:
                 alert = detail
+            elif previous:
+                alert = previous
             elif notice and ("unavailable" in notice or "shortcut" in notice.lower()):
                 alert = notice
             self.alert.configure(text=alert)

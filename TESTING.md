@@ -33,6 +33,18 @@ The separate `tests/windows_app_hook.py --obs-archive <official-OBS-ZIP>` test v
 
 ## History, preferences and storage
 
+For a source-only check on Windows with the desktop test dependencies installed, run these commands one at a time from the project root.
+
+```powershell
+python -B tests\ui_controller.py RecorderWindowTests
+python -B tests\archive_review.py
+python -B tests\library_checks.py
+```
+
+The selected controller tests use an invisible desktop, simulated recorder replies and mock shortcuts. They cover source selections rejected by a locked sound check, Stop and Discard timeouts, delayed saves that race with Discard, interruption before the first recording update, tray warnings, active calls in History and shortcut preferences. Running the entire controller file also registers test keys on a separate desktop.
+
+Archive tests hold a Windows output lock on a synthetic call, check that a later transcript can finish, then release the lock and verify retry. History tests cover damaged save information and repair, renaming a call while its transcript finishes, and navigating Unicode search matches.
+
 The package test exercises update, rollback and a second update in its own temporary installation. It uses a temporary Startup directory for shortcut ownership tests and verifies that a failed shortcut change restores the old pair. The guide, preference tabs and main recorder are checked at four display scales. The tests cover enabling shortcuts from the recorder, handling a conflict and trying again, using the sound check without opening Settings, and scrolling to reach the bottom of Settings on short displays. Installer and recovery tests exercise the real windows on an isolated desktop with setup operations intercepted.
 
 History tests rebuild the in-memory index, match transcript text, step between highlighted results, seek within a synthetic MKV and check favorites, titles and retries. The final Windows speaker call is intercepted. The storage tests simulate supported and unsupported recycling, changes after preview, independent retention, missing favorites and conflict handling. The live Windows Recycle Bin check uses a unique synthetic payload on an ephemeral GitHub-hosted runner only. Local tests never empty or modify the Windows Bin.

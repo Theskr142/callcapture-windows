@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 import uuid
@@ -19,6 +20,18 @@ from runtime import Archive, current_status, send_action, write_json
 from main import Controller
 from soundcheck import SoundCheck, check_result
 from windows import Hotkeys, Instance, kernel, user32
+
+
+def private_desktop():
+    user32.CreateDesktopW.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPVOID,
+                                      wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID)
+    user32.CreateDesktopW.restype = wintypes.HANDLE
+    user32.SetThreadDesktop.argtypes = (wintypes.HANDLE,)
+    user32.CloseDesktop.argtypes = (wintypes.HANDLE,)
+    desktop = user32.CreateDesktopW("CallCaptureTest" + uuid.uuid4().hex, None, None, 0, 0x1FF, None)
+    if not desktop:
+        raise ctypes.WinError(ctypes.get_last_error())
+    return desktop
 
 
 class ControllerTests(unittest.TestCase):
@@ -102,13 +115,8 @@ class ControllerTests(unittest.TestCase):
         self.assertEqual(list(outside.iterdir()), [])
 
     def test_sound_check_discard_at_stop_and_after_playback_never_discards_a_call(self):
-        controller = Controller.__new__(Controller)
-        controller.mode = "mic"
-        controller.notice = self.messages.append
-        rec = controller.recorder = Recorder(self.archive.home, self.archive.recordings, None, controller.notice)
-        rec.control.mkdir()
-        rec.bound = True
-        check = controller.check = SoundCheck(self.archive.home)
+        controller = self.shortcut_controller()
+        rec, check = controller.recorder, controller.check
         check.folder.mkdir()
         clip = check.folder / "Check-test.mkv"
         marker = clip.with_suffix(".mkv.check")
@@ -158,14 +166,11 @@ class ControllerTests(unittest.TestCase):
                 start.assert_called_once_with(self.file, target, *fields)
 
     def test_locked_sound_check_stays_discardable_and_source_change_clears_it(self):
-        controller = Controller.__new__(Controller)
-        controller.mode = "mic"
+        controller = self.shortcut_controller()
         controller.settings = {}
         controller.settings_path = self.archive.home / "preferences.json"
-        controller.notice = self.messages.append
-        rec = controller.recorder = Recorder(self.archive.home, self.archive.recordings, None, controller.notice)
+        rec, check = controller.recorder, controller.check
         rec.phase = "idle"
-        check = controller.check = SoundCheck(self.archive.home)
         check.folder.mkdir()
         clip = check.folder / "Check-sample.mkv"
         clip.write_bytes(b"temporary check")
@@ -351,6 +356,9 @@ class ControllerTests(unittest.TestCase):
 
     def shortcut_controller(self):
         controller = Controller.__new__(Controller)
+        controller.discard_request = None
+        controller.closing_discards = set()
+        controller.last_notice = ""
         controller.mode = "mic"
         controller.notice = self.messages.append
         controller.save_unconfirmed = False
@@ -551,6 +559,7 @@ class ControllerTests(unittest.TestCase):
         status.write_text("idle\n")
         rec.tick("mic")
         self.assertTrue(rec.command_unconfirmed)
+        self.assertTrue(rec.interrupted)
         controller.settle_shortcut()
         (rec.control / "obs.ack").write_text(token + "\n")
         rec.tick("mic")
@@ -589,13 +598,7 @@ class ControllerTests(unittest.TestCase):
     def test_hotkeys_dispatch_and_conflict_on_isolated_desktop(self):
         # An invisible desktop owns these test registrations. The test never sends
         # keystrokes to the input desktop or changes any other program's bindings.
-        user32.CreateDesktopW.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPVOID,
-                                          wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID)
-        user32.CreateDesktopW.restype = wintypes.HANDLE
-        user32.SetThreadDesktop.argtypes = (wintypes.HANDLE,)
-        user32.CloseDesktop.argtypes = (wintypes.HANDLE,)
-        desktop = user32.CreateDesktopW("CallCaptureTest" + uuid.uuid4().hex, None, None, 0, 0x1FF, None)
-        self.assertTrue(desktop)
+        desktop = private_desktop()
         self.addCleanup(user32.CloseDesktop, desktop)
 
         class TestKeys(Hotkeys):
@@ -619,6 +622,707 @@ class ControllerTests(unittest.TestCase):
         for ident, expected in ((1, "hotkey-toggle"), (2, "hotkey-discard")):
             self.assertTrue(user32.PostThreadMessageW(first.thread_id, 0x312, ident, 0))
             self.assertEqual(queue.get(timeout=2), expected)
+
+
+class RecorderWindowTests(unittest.TestCase):
+    """Use the controller's real event loop steps, with no live recorder, keys or tray."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.desktop = private_desktop()
+        if not user32.SetThreadDesktop(cls.desktop):
+            raise ctypes.WinError(ctypes.get_last_error())
+
+    def setUp(self):
+        import tkinter as tk
+        from panel import Tray
+
+        self.tray_type = Tray
+        folder = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        self.home, self.data = folder / "home", folder / "archive"
+        self.control = self.home / "Control"
+        self.control.mkdir(parents=True)
+        self.prefs = self.home / "preferences.json"
+        write_json(self.prefs, {"mode": "mic", "hotkeys": True})
+        self.root = tk.Tk()
+        self.root.withdraw()
+        self.addCleanup(self.root.destroy)
+        self.errors = []
+        self.root.report_callback_exception = lambda cls, error, tb: self.errors.append(error)
+        self.enterContext(patch.object(self.root, "after"))  # Manual poll only, never run begin().
+        self.enterContext(patch("panel.Tray")).return_value.icon.visible = True
+        self.register = self.enterContext(patch("main.Hotkeys", return_value=Mock(error="")))
+        self.enterContext(patch("options.startup_enabled", return_value=False))
+        self.enterContext(patch("options.set_startup", side_effect=AssertionError("Unexpected shortcut change")))
+        for dialog in ("showerror", "showinfo"):
+            self.enterContext(patch("tkinter.messagebox." + dialog, side_effect=AssertionError("Unexpected dialog")))
+        self.enterContext(patch("main.backend.running", return_value=False))
+        self.enterContext(patch("main.backend.prepare"))
+        self.enterContext(patch("main.backend.launch"))
+        self.worker = self.enterContext(patch.object(Archive, "start_worker"))
+        self.write("sources", "mode\tmic\nmicrophones\tdefault\tSynthetic microphone")
+        self.write("levels", "-1200 -99900 mic-only")
+
+    def write(self, name, value):
+        (self.control / ("obs." + name)).write_text(value + "\n", encoding="utf-8")
+
+    def open_panel(self, *, idle=True):
+        args = SimpleNamespace(fixture_mic=None, fixture_call=None, no_hotkeys=False, hotkeys=None)
+        self.app = Controller(self.root, self.home, self.data, args)
+        self.addCleanup(self.app.close)
+        self.rec = self.app.recorder
+        self.panel = self.app.panel
+        self.rec.bound = True
+        self.call = self.app.archive.recordings / "2026-01-02/Call-10-15-00.mkv"
+        self.call.parent.mkdir()
+        if idle:
+            self.poll("idle")
+
+    def poll(self, phase, *, ack=False, purpose="recording", action=None):
+        self.write("status", phase)
+        self.write("purpose", purpose)
+        if ack:
+            self.write("ack", self.rec.pending[1])
+        if action:
+            self.app.events.put(action)
+        self.app.idle_refresh_at = 0
+        self.app.archive.next_scan = 0
+        self.app.poll()
+        self.root.update()
+        self.assertFalse(self.errors)
+        self.assertNotEqual(self.app.last_notice, "A recorder action failed. See the application log.")
+
+    def record(self):
+        self.open_panel()
+        self.poll("idle", action="hotkey-toggle")
+        self.call.write_bytes(b"synthetic")
+        self.poll("recording", ack=True)
+        self.assertEqual(self.rec.phase, "recording")
+
+    def miss_command(self, action):
+        self.app.hide()
+        self.poll("recording", action=action)
+        command, token, _ = self.rec.pending
+        self.rec.pending = command, token, time.monotonic() - 1
+        self.poll("recording")
+
+    def test_missing_discard_ack_shows_hidden_recorder_and_allows_retry(self):
+        self.record()
+        self.miss_command("hotkey-discard")
+        self.assertEqual(self.root.state(), "normal")
+        self.assertTrue(self.panel.alert.winfo_viewable())
+        self.assertIn("discard", self.panel.alert["text"].lower())
+        self.assertIn("recording", self.panel.alert["text"].lower())
+        self.app.tray.icon.notify.assert_called_once_with(self.panel.alert["text"], "CallCapture")
+        self.assertTrue(self.call.exists())
+        self.poll("recording", action="hotkey-discard")
+        self.assertEqual(self.rec.pending[0], "discard")
+        self.assertFalse(self.panel.alert.winfo_viewable())
+
+    def test_discard_with_lost_status_restores_panel_without_assuming_success(self):
+        self.record()
+        self.app.hide()
+        self.poll("recording", action="hotkey-discard")
+        (self.control / "obs.status").unlink()
+        self.rec.last_status -= 4
+        self.app.poll()
+        self.root.update()
+        self.assertEqual(self.root.state(), "normal")
+        self.assertTrue(self.panel.alert.winfo_viewable())
+        self.assertEqual(self.rec.phase, "connection lost")
+        self.assertTrue(self.call.exists())
+        self.assertIsNone(self.app.hide_after_finish)
+        self.poll("discarding", ack=True)
+        self.assertFalse(self.panel.alert.winfo_viewable())
+
+    def test_failed_preflight_cancellation_is_visible(self):
+        self.open_panel()
+        self.poll("idle", action="hotkey-toggle")
+        self.poll("idle", action="hotkey-discard")
+        self.assertTrue(self.rec.wait_discard)
+        self.app.hide()
+        with patch("recorder.atomic_text", side_effect=OSError("full")), self.assertLogs("callcapture", "ERROR"):
+            self.poll("starting", ack=True)
+        self.poll("recording")
+        self.assertEqual(self.root.state(), "normal")
+        self.assertTrue(self.panel.alert.winfo_viewable())
+        self.assertIn("recording", self.panel.alert["text"].lower())
+        self.assertFalse(self.rec.wait_discard)
+        self.assertIsNone(self.rec.pending)
+
+    def test_discard_button_supersedes_delayed_save(self):
+        self.record()
+        self.panel.primary.invoke()
+        self.poll("stopping", ack=True)
+        self.poll("save delayed")
+        self.panel.discard.invoke()
+        self.assertEqual(self.rec.pending[0], "discard")
+        self.call.with_suffix(".mkv.discard").write_text("CallCapture F4 discard\n")
+        self.poll("discarding", ack=True)
+        self.poll("idle")
+        self.assertFalse(self.call.exists())
+        self.worker.assert_not_called()
+        self.assertIsNone(self.app.confirm_until)
+        self.assertEqual(self.panel.status["text"], "Ready to record")
+        self.assertEqual(self.root.state(), "normal")
+
+    def late_discard(self, action, *, idle_first=False):
+        self.record()
+        self.panel.primary.invoke()
+        self.poll("stopping", ack=True)
+        self.poll("save delayed")
+        if action == "button":
+            self.panel.discard.invoke()
+        else:
+            self.app.hide()
+            self.poll("save delayed", action=action)
+        self.assertEqual(self.rec.pending[0], "discard")
+        self.call.with_suffix(".mkv.ready").write_text("OBS stopped\nmic-only\n")
+        if idle_first:
+            self.poll("idle")
+            self.assertIsNotNone(self.rec.pending)
+        self.poll("idle", ack=True)
+        self.poll("idle")
+        self.assertEqual(self.call.read_bytes(), b"synthetic")
+        self.assertIsNone(self.app.confirm_until)
+        self.assertEqual(self.root.state(), "normal")
+        self.assertTrue(self.panel.alert.winfo_viewable())
+        self.assertIn("discard", self.panel.alert["text"].lower())
+        self.assertIn("already saved", self.panel.alert["text"].lower())
+        self.app.tray.icon.notify.assert_called_once_with(self.panel.alert["text"], "CallCapture")
+        self.poll("idle", action="hotkey-toggle")
+        self.assertEqual(self.rec.pending[0], "start")
+        self.assertFalse(self.panel.alert.winfo_viewable())
+
+    def test_late_shortcut_discard_reports_saved_call(self):
+        self.late_discard("hotkey-discard")
+
+    def test_late_button_discard_reports_saved_call(self):
+        self.late_discard("button")
+
+    def test_late_tray_discard_after_idle_before_ack(self):
+        self.late_discard("discard", idle_first=True)
+
+    def test_save_finished_between_last_panel_update_and_discard_click(self):
+        self.record()
+        self.panel.primary.invoke()
+        self.poll("save delayed", ack=True)
+        self.call.with_suffix(".mkv.ready").write_text("OBS stopped\nmic-only\n")
+        self.write("status", "idle")
+        self.panel.discard.invoke()
+        self.poll("idle")
+        self.assertIsNone(self.rec.pending)
+        self.assertIsNone(self.app.confirm_until)
+        self.assertEqual(self.root.state(), "normal")
+        self.assertIn("already saved", self.panel.alert["text"])
+        self.app.tray.icon.notify.assert_called_once()
+        self.assertEqual(self.call.read_bytes(), b"synthetic")
+
+    def test_conflicting_discard_and_save_never_appear_successful(self):
+        self.record()
+        self.panel.discard.invoke()
+        self.call.with_suffix(".mkv.ready").write_text("OBS stopped\nmic-only\n")
+        self.call.with_suffix(".mkv.discard").write_text("CallCapture F4 discard\n")
+        with self.assertLogs("callcapture", "ERROR"):
+            self.poll("idle", ack=True)
+        self.assertIn("Discard unconfirmed", self.panel.alert["text"])
+        self.assertEqual(self.call.read_bytes(), b"synthetic")
+        self.worker.assert_not_called()
+
+    def test_archive_read_failure_does_not_prevent_sending_discard(self):
+        self.record()
+        with patch.object(self.app.archive, "interrupted", side_effect=PermissionError("busy")), \
+                self.assertLogs("callcapture", "WARNING"):
+            self.panel.discard.invoke()
+        self.assertEqual(self.rec.pending[0], "discard")
+        self.poll("idle", ack=True)
+        self.assertIn("Discard unconfirmed", self.panel.alert["text"])
+        self.assertTrue(self.call.exists())
+
+    def test_shortcut_discard_waits_for_its_own_receipt(self):
+        self.record()
+        self.poll("recording", action="hotkey-discard")
+        other = self.call.with_name("Call-08-00-00.mkv")
+        other.write_bytes(b"other")
+        other.with_suffix(".mkv.discard").write_text("CallCapture F4 discard\n")
+        self.poll("idle", ack=True)
+        self.assertTrue(self.call.is_file())
+        self.assertEqual(self.root.state(), "normal")
+        self.assertIn("Discard unconfirmed", self.panel.alert["text"])
+        self.assertEqual(self.app.interrupted_calls, {self.call})
+        # Starting explicitly must leave the earlier file out of the next discard.
+        self.panel.primary.invoke()
+        second = self.call.with_name("Call-10-16-00.mkv")
+        second.write_bytes(b"next")
+        self.poll("recording", ack=True, action="hotkey-discard")
+        second.with_suffix(".mkv.discard").write_text("CallCapture F4 discard\n")
+        self.poll("idle", ack=True)
+        self.assertFalse(second.exists() or self.app.capture_error)
+        self.assertTrue(self.call.exists())
+
+    def test_duplicate_discard_at_idle_does_not_replace_confirmation(self):
+        self.record()
+        self.poll("recording", action="hotkey-discard")
+        self.call.with_suffix(".mkv.discard").write_text("CallCapture F4 discard\n")
+        self.poll("idle", ack=True, action="hotkey-discard")
+        self.poll("idle", action="show")
+        self.assertFalse(self.call.exists() or self.app.capture_error)
+        self.assertEqual(self.panel.status["text"], "Ready to record")
+
+    def test_panel_discard_reports_failed_delete_and_clears_after_retry(self):
+        self.record()
+        self.panel.discard.invoke()
+        self.call.with_suffix(".mkv.discard").write_text("CallCapture F4 discard\n")
+        with patch("runtime.delete_when_closed", side_effect=PermissionError("busy")), \
+                self.assertLogs("callcapture", "ERROR"):
+            self.poll("idle", ack=True)
+        self.assertTrue(self.call.exists())
+        self.assertIn("Discard unconfirmed", self.panel.alert["text"])
+        self.poll("idle")
+        self.assertFalse(self.call.exists() or self.app.capture_error)
+        self.assertEqual(self.panel.status["text"], "Ready to record")
+
+    def test_disappearing_receipt_cannot_confirm_discard_of_locked_file(self):
+        self.record()
+        self.poll("recording", action="hotkey-discard")
+        marker = self.call.with_suffix(".mkv.discard")
+        marker.write_text("CallCapture F4 discard\n")
+        with self.call.open("rb"):
+            self.poll("idle", ack=True)
+            self.assertTrue(marker.exists())
+            marker.unlink()
+            self.poll("idle")
+        self.assertEqual(self.root.state(), "normal")
+        self.assertIn("Discard unconfirmed", self.panel.alert["text"])
+        self.assertEqual(self.app.interrupted_calls, {self.call})
+        self.assertTrue(self.call.exists())
+
+    def test_immediate_start_without_tray_still_shows_late_discard(self):
+        self.record()
+        self.app.tray = None
+        self.poll("recording", action="save")
+        self.poll("save delayed", ack=True, action="discard")
+        self.call.with_suffix(".mkv.ready").write_text("OBS stopped\nmic-only\n")
+        self.poll("idle", ack=True, action="hotkey-toggle")
+        self.assertEqual(self.rec.pending[0], "start")
+        self.assertTrue(self.panel.alert.winfo_viewable())
+        self.assertIn("already saved", self.panel.alert["text"])
+        self.write("health", "mic-missing")
+        self.poll("recording", ack=True)
+        self.assertIn("microphone disconnected", self.panel.alert["text"])
+        self.write("health", "ok")
+        with patch("main.time.monotonic", return_value=time.monotonic() + 10):
+            self.poll("recording")
+        self.assertFalse(self.panel.alert.winfo_viewable())
+
+    def test_unconfirmed_stop_followed_by_discard_does_not_claim_saved(self):
+        self.record()
+        self.poll("recording", action="save")
+        command, token, _ = self.rec.pending
+        self.rec.pending = command, token, time.monotonic() - 1
+        self.poll("idle", action="hotkey-discard")
+        self.assertTrue(self.rec.interrupted)
+        self.assertNotIn("already saved", self.app.capture_error)
+        self.assertEqual(self.panel.status["text"], "Save unconfirmed")
+
+    def test_shortcut_discard_receipt_consumed_on_first_idle(self):
+        self.record()
+        self.poll("recording", action="hotkey-discard")
+        self.call.with_suffix(".mkv.discard").write_text("CallCapture F4 discard\n")
+        self.poll("idle", ack=True)
+        self.assertFalse(self.call.exists())
+        self.assertFalse(self.app.capture_error)
+        self.assertEqual(self.root.state(), "withdrawn")
+
+    def test_reconnect_after_attached_recorder_dies_guards_the_call(self):
+        self.open_panel()
+        write_json(self.home / "capture-session.json",
+                   {"recordings": str(self.app.archive.recordings), "fixtures": []})
+        with patch("main.backend.running", return_value=True):
+            self.rec.attach()
+        self.assertIsNone(self.rec.process)
+        self.poll("idle", action="hotkey-toggle")
+        self.call.write_bytes(b"synthetic")
+        self.poll("recording", ack=True)
+        (self.control / "obs.status").unlink()
+        self.rec.last_status -= 4
+        self.rec.tick("mic")
+        self.assertEqual(self.rec.phase, "connection lost")
+        self.app.dispatch("reconnect")
+        self.poll("idle", action="hotkey-toggle")
+        self.assertTrue(self.rec.interrupted)
+        self.assertIsNone(self.rec.pending)
+        self.assertEqual(self.panel.status["text"], "Save unconfirmed")
+        self.panel.primary.invoke()
+        self.assertEqual(self.rec.pending[0], "start")
+
+    def early_exit(self, *, owned, created):
+        self.open_panel(idle=False)
+        older = self.call.with_name("Call-09-00-00.mkv")
+        older.write_bytes(b"earlier")
+        if owned:
+            self.rec.process = Mock()
+            self.rec.process.poll.return_value = 1
+        self.poll("idle", action="hotkey-toggle")
+        self.poll("starting", ack=True)
+        if created:
+            self.call.write_bytes(b"partial")
+        self.assertIsNone(self.rec.started)
+        (self.control / "obs.status").unlink()
+        self.rec.last_status -= 4
+        self.app.poll()
+        self.assertEqual(self.rec.phase, "offline" if owned else "connection lost")
+        self.app.dispatch("reconnect")
+        self.poll("idle", action="hotkey-toggle")
+        self.assertEqual(self.rec.interrupted, created)
+        if created:
+            self.assertEqual(self.app.interrupted_calls, {self.call})
+            self.assertIsNone(self.rec.pending)
+            self.assertEqual(self.panel.status["text"], "Save unconfirmed")
+            self.assertEqual(self.call.read_bytes(), b"partial")
+            with patch("worker.duration_of", return_value=10):
+                self.app.archive.recover(self.call, "mic")
+            self.poll("idle", action="hotkey-toggle")
+        self.assertEqual(self.rec.pending[0], "start")
+        self.assertEqual(older.read_bytes(), b"earlier")
+
+    def test_exit_before_first_recording_status_guards_new_file(self):
+        self.early_exit(owned=True, created=True)
+
+    def test_attached_exit_before_first_recording_status_guards_new_file(self):
+        self.early_exit(owned=False, created=True)
+
+    def test_preflight_exit_without_new_file_does_not_block(self):
+        self.early_exit(owned=True, created=False)
+
+    def test_interruption_tray_badge_until_review(self):
+        from panel import ICON_COLORS
+
+        self.record()
+        tray = self.tray_type.__new__(self.tray_type)
+        tray.icons = {key: key for key in ICON_COLORS}
+        tray.icon = Mock(visible=True)
+        tray.status = "recording"
+        self.app.tray = tray
+        (self.control / "obs.status").unlink()
+        self.rec.last_status -= 4
+        self.app.poll()
+        self.app.dispatch("reconnect")
+        self.poll("idle")
+        self.assertIn("Save unconfirmed", tray.icon.title)
+        self.assertEqual(tray.status, "attention")
+        self.assertEqual(tray.icon.icon, "attention")
+        with patch("worker.duration_of", return_value=10):
+            self.app.archive.recover(self.call, "mic")
+        self.poll("idle")
+        self.assertEqual(tray.status, "ready")
+
+    def test_repeated_start_cannot_cover_current_microphone_warning(self):
+        self.open_panel()
+        self.poll("idle", action="hotkey-toggle")
+        self.poll("idle", action="hotkey-toggle")
+        self.write("health", "mic-missing")
+        self.poll("recording", ack=True)
+        self.assertFalse(self.app.capture_error)
+        self.assertIn("microphone disconnected", self.panel.alert["text"])
+        self.assertNotIn("Wait for OBS", self.app.last_notice)
+
+    def repeated_stop(self, action, transition, marker, receipt):
+        self.record()
+        self.poll("recording", action=action)
+        self.poll("recording", action=action)
+        self.poll(transition, ack=True, action=action)
+        self.call.with_suffix(".mkv." + marker).write_text(receipt)
+        self.poll("idle")
+        self.poll("idle", action="show")
+        self.assertFalse(self.app.capture_error)
+        self.assertEqual(self.panel.status["text"], "Ready to record")
+        self.assertFalse(self.panel.alert.winfo_viewable())
+
+    def test_repeated_save_error_expires_at_idle(self):
+        self.repeated_stop("hotkey-toggle", "stopping", "ready", "OBS stopped\nmic-only\n")
+
+    def test_repeated_discard_error_expires_at_idle(self):
+        self.repeated_stop("hotkey-discard", "discarding", "discard", "CallCapture F4 discard\n")
+
+    def test_unavailable_input_error_expires_when_device_returns(self):
+        self.all_sources("app")
+        self.open_panel()
+        catalogue = (self.control / "obs.sources").read_text()
+        for mode, missing in (("app", "apps"), ("mic", "microphones"), ("system", "output")):
+            with self.subTest(missing=missing):
+                self.app.dispatch("mode-" + mode)
+                self.write("sources", "\n".join(line for line in catalogue.splitlines()
+                                                if not line.startswith(missing + "\t")))
+                self.app.next_sources = 0
+                self.poll("idle", action="hotkey-toggle")
+                self.assertTrue(self.app.capture_error)
+                self.assertIsNone(self.rec.pending)
+                self.write("sources", catalogue)
+                self.app.next_sources = 0
+                self.poll("idle")
+                self.assertFalse(self.app.capture_error)
+                self.assertEqual(self.panel.status["text"], "Ready to record")
+                self.assertFalse(self.panel.primary.instate(["disabled"]))
+
+    def test_history_excludes_live_file_then_shows_closed_call(self):
+        self.open_panel(idle=False)
+        older = self.call.with_name("Call-08-00-00.mkv")
+        older.write_bytes(b"earlier interruption")
+        self.poll("idle", action="hotkey-toggle")
+        self.poll("recording", ack=True)
+
+        def until(condition):
+            deadline = time.monotonic() + 6
+            while not condition() and time.monotonic() < deadline:
+                self.root.update()
+                time.sleep(.015)
+            self.assertTrue(condition())
+            self.assertFalse(self.errors)
+
+        with patch("history.duration", return_value=10), self.call.open("wb") as stream:
+            stream.write(b"in progress")
+            stream.flush()
+            self.app.dispatch("history")
+            view = self.app.history
+            until(lambda: view.selected)
+            self.assertEqual([call.source for call in view.calls.values()], [older])
+            self.assertFalse(view.action.winfo_ismapped() and not view.action.instate(["disabled"]))
+            self.poll("recording", action="save")
+        self.call.with_suffix(".mkv.ready").write_text("OBS stopped\nmic-only\n")
+        self.poll("idle", ack=True)
+        until(lambda: len(view.calls) == 2)
+        states = {call.source: call.status for call in view.calls.values()}
+        self.assertEqual(states, {self.call: "Queued", older: "Unconfirmed"})
+        self.assertTrue(view.action.winfo_ismapped())
+        self.assertFalse(view.action.instate(["disabled"]))
+
+    def retry_stop(self, reopen):
+        self.record()
+        self.miss_command("hotkey-toggle")
+        self.assertTrue(self.panel.alert.winfo_viewable())
+        self.assertIn("recording", self.panel.alert["text"].lower())
+        self.panel.primary.invoke()
+        self.poll("stopping", ack=True)
+        if reopen:
+            self.app.dispatch("show")
+        self.call.with_suffix(".mkv.ready").write_text("OBS stopped\nmic-only\n")
+        self.poll("idle")
+        self.worker.assert_called_once()
+        if not reopen:
+            self.assertEqual(self.panel.status["text"], "Recording saved")
+            with patch("main.time.monotonic", return_value=self.app.confirm_until + .1):
+                self.poll("idle")
+        self.poll("idle", action="show")
+        self.assertFalse(self.rec.interrupted or self.app.save_unconfirmed)
+        self.assertEqual(self.panel.status["text"], "Ready to record")
+        self.poll("idle", action="hotkey-toggle")
+        self.assertEqual(self.rec.pending[0], "start")
+
+    def test_confirmed_save_retry_clears_warning(self):
+        self.retry_stop(False)
+
+    def test_confirmed_save_retry_with_reopened_panel_allows_next_call(self):
+        self.retry_stop(True)
+
+    def test_timeout_followed_by_idle_without_a_retry_still_requires_review(self):
+        self.record()
+        self.miss_command("hotkey-toggle")
+        self.poll("idle", action="hotkey-toggle")
+        self.assertTrue(self.rec.interrupted)
+        self.assertIsNone(self.rec.pending)
+        self.assertIsNone(self.app.confirm_until)
+        self.assertEqual(self.panel.status["text"], "Save unconfirmed")
+
+    def test_only_successful_recovery_resolves_interruption(self):
+        self.record()
+        error = "error: OBS did not confirm a saved recording"
+        self.poll(error, action="hotkey-toggle")
+        self.assertTrue(self.rec.interrupted)
+        with patch("tkinter.simpledialog.Dialog.wait_window", lambda dialog, _: dialog.cancel()):
+            self.app.dispatch("review-interrupted")
+        self.assertTrue(self.rec.interrupted)
+        with patch("worker.duration_of", return_value=10), \
+                patch("tkinter.simpledialog.Dialog.wait_window", lambda dialog, _: dialog.ok()):
+            self.app.dispatch("review-interrupted")
+        self.poll(error)
+        self.worker.assert_called_once()
+        self.assertFalse(self.rec.interrupted or self.app.save_unconfirmed or self.app.capture_error)
+        self.assertNotIn("Review interrupted", self.panel.detail["text"])
+        self.poll(error, action="hotkey-toggle")
+        self.assertEqual(self.rec.pending[0], "start")
+        self.poll("recording", ack=True)
+        second = self.call.with_name("Call-10-16-00.mkv")
+        second.write_bytes(b"another interruption")
+        self.poll(error)
+        self.assertTrue(self.rec.interrupted)
+        self.assertEqual(self.app.interrupted_calls, {second})
+
+    def recover_among_older_calls(self, older_first, *, immediate=False):
+        self.open_panel(idle=False)
+        old = self.call.with_name("Call-08-30-00.mkv")
+        old.write_bytes(b"earlier interruption")
+        if not immediate:
+            self.poll("idle")
+        self.poll("idle", action="hotkey-toggle")
+        self.call.write_bytes(b"current interruption")
+        self.poll("recording", ack=True)
+        error = "error: OBS did not confirm a saved recording"
+        self.poll(error)
+        with patch("worker.duration_of", return_value=10):
+            if older_first:
+                self.app.archive.recover(old, "mic")
+                self.poll(error, action="hotkey-toggle")
+                self.assertTrue(self.rec.interrupted)
+                self.assertIsNone(self.rec.pending)
+            self.app.archive.recover(self.call, "mic")
+        self.poll(error)
+        self.assertFalse(self.rec.interrupted or self.app.save_unconfirmed)
+        self.assertEqual(self.panel.status["text"], "Ready to record")
+        self.assertEqual(list(self.app.archive.interrupted()), [] if older_first else [old])
+
+    def test_recovering_older_call_does_not_unlock_current_interruption(self):
+        self.recover_among_older_calls(True)
+
+    def test_older_calls_do_not_keep_recovered_call_blocked(self):
+        self.recover_among_older_calls(False)
+
+    def test_start_on_first_idle_heartbeat_distinguishes_older_interruptions(self):
+        self.recover_among_older_calls(False, immediate=True)
+
+    def test_recovery_after_temporarily_unavailable_archive(self):
+        self.record()
+        error = "error: OBS did not confirm a saved recording"
+        with patch.object(self.app.archive, "new_interruptions", side_effect=OSError("unavailable")), \
+                self.assertLogs("callcapture", "WARNING"):
+            self.poll(error)
+        self.assertTrue(self.rec.interrupted)
+        with patch("worker.duration_of", return_value=10):
+            self.app.archive.recover(self.call, "mic")
+        self.poll(error)
+        self.assertFalse(self.rec.interrupted)
+        self.assertEqual(self.panel.status["text"], "Ready to record")
+
+    def start_check(self):
+        self.open_panel()
+        self.poll("idle", action="sound-check")
+        self.poll("recording", ack=True, purpose="check")
+        clip = self.app.check.folder / "Check-sample.mkv"
+        clip.parent.mkdir()
+        clip.write_bytes(b"synthetic")
+        return clip
+
+    def all_sources(self, mode):
+        write_json(self.prefs, {"mode": mode, "app_id": "one.exe", "microphone_id": "default"})
+        self.write("sources", "mode\tsystem\nmode\tmic\nmode\tapp\noutput\tOutput\n"
+                   "microphones\tdefault\tFirst mic\nmicrophones\tsecond\tSecond mic\n"
+                   "apps\tone.exe\tFirst app\napps\ttwo.exe\tSecond app")
+
+    def rejected_choice(self, mode, field):
+        from runtime import read_json
+
+        self.all_sources(mode)
+        original = read_json(self.prefs)
+        clip = self.start_check()
+        clip.with_suffix(".mkv.check").touch()
+        with patch.object(self.app.check, "result", return_value="Both sources heard."):
+            self.poll("idle", purpose="check")
+        self.panel.set_expanded(True)
+        box = {"mode": self.panel.mode, "mic": self.panel.microphone.box, "app": self.panel.app.box}[field]
+        self.assertEqual(box.current(), 0)
+        with clip.open("rb"):
+            for attempt in range(2):
+                box.current(1)
+                box.event_generate("<<ComboboxSelected>>")
+                self.assertEqual(box.current(), 0, f"stale {field} on attempt {attempt + 1}")
+                self.poll("idle", purpose="check")
+                self.assertIn("still open", self.app.last_notice)
+        self.app.next_sources = 0
+        self.poll("idle")
+        self.assertEqual(box.current(), 0)
+        self.assertEqual(read_json(self.prefs), original)
+        self.panel.primary.invoke()
+        fields = (self.control / "obs.command").read_text().splitlines()
+        self.assertEqual((fields[0], fields[2], fields[3], fields[5]), ("start", "default", mode, "one.exe"))
+
+    def test_repeated_rejected_mode_restores_actual_scope(self):
+        self.rejected_choice("system", "mode")
+
+    def test_repeated_rejected_mic_restores_actual_input(self):
+        self.rejected_choice("app", "mic")
+
+    def test_repeated_rejected_app_restores_actual_input(self):
+        self.rejected_choice("app", "app")
+
+    def test_source_preferences_write_failure_keeps_previous_choice(self):
+        from runtime import read_json
+
+        self.all_sources("system")
+        self.open_panel()
+        self.panel.set_expanded(True)
+        with patch("main.write_json", side_effect=OSError("write failed")):
+            self.panel.mode.current(1)
+            self.panel.mode.event_generate("<<ComboboxSelected>>")
+        self.assertEqual(self.app.mode, "system")
+        self.assertEqual(self.panel.mode.current(), 0)
+        self.assertEqual(self.app.settings, read_json(self.prefs))
+        self.panel.mode.current(1)
+        self.panel.mode.event_generate("<<ComboboxSelected>>")
+        self.poll("idle")
+        self.assertEqual(self.app.mode, "mic")
+        self.assertEqual(self.panel.mode.current(), 1)
+        self.assertEqual(read_json(self.prefs)["mode"], "mic")
+
+    def test_failed_sound_check_has_discard_but_no_playback(self):
+        clip = self.start_check()
+        error = "error: OBS did not confirm a saved recording"
+        self.poll(error, purpose="check")
+        self.assertTrue(self.panel.compact_discard_check.winfo_viewable())
+        self.assertTrue(self.panel.sample_action.instate(["disabled"]))
+        self.assertFalse(self.rec.interrupted)
+        self.poll(error, purpose="check", action="hotkey-discard")
+        self.assertFalse(clip.exists())
+        self.assertFalse(self.app.check.can_discard)
+        self.worker.assert_not_called()
+
+    def test_successful_sound_check_discard_retry_clears_the_error(self):
+        clip = self.start_check()
+        clip.with_suffix(".mkv.check").touch()
+        with patch.object(self.app.check, "result", return_value="Microphone heard."):
+            self.poll("idle", purpose="check")
+        with clip.open("rb"):
+            self.panel.compact_discard_check.invoke()
+            self.poll("idle", purpose="check")
+            self.assertTrue(self.panel.alert.winfo_viewable())
+        self.panel.compact_discard_check.invoke()
+        self.poll("idle", purpose="check")
+        self.assertFalse(clip.exists())
+        self.assertFalse(self.panel.alert.winfo_viewable())
+        self.assertEqual(self.panel.status["text"], "Ready to record")
+
+    def test_saving_disabled_keys_after_startup_conflict_keeps_them_off(self):
+        from tkinter import ttk
+        from runtime import read_json
+
+        self.register.return_value.error = "F5 is unavailable. The panel buttons still work."
+        self.open_panel()
+        self.assertTrue(self.panel.alert.winfo_viewable())
+        self.app.dispatch("options")
+        self.assertFalse(self.app.shortcut_choice.instate(["selected"]))
+        general = self.app.shortcut_choice.master
+        keys = [child for frame in general.winfo_children() for child in frame.winfo_children()
+                if isinstance(child, ttk.Combobox)]
+        self.assertEqual(len(keys), 2)
+        keys[0].set("F6")
+        keys[1].set("F7")
+        self.app.save_button.invoke()
+        self.poll("idle")
+        saved = read_json(self.prefs)
+        self.assertEqual(saved["keys"], "F6,F7")
+        self.assertFalse(saved["hotkeys"])
+        self.assertFalse(self.panel.alert.winfo_viewable())
+        self.assertIn("Enable F6 / F7", self.panel.shortcut["text"])
+        self.register.assert_called_once()
 
 
 if __name__ == "__main__":

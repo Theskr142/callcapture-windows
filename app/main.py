@@ -18,11 +18,14 @@ from windows import bind_taskbar_relaunch, documents, Hotkeys, Instance, parse_h
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from capture import backend
+from recorder import ActionUnavailable, Recorder
 
 log = logging.getLogger("callcapture")
 ACTIONS = ("status", "show", "start", "save", "discard", "retry", "quit", "mode-mic",
            "mode-browser", "mode-app", "mode-system", "reconnect", "refresh-sources",
            "sound-check", "play-check", "discard-check")
+DISCARD_TOO_LATE = "Discard failed. The call was already saved. Check Recent calls."
+DISCARD_UNCONFIRMED = "Discard unconfirmed. This call may have been saved. Check the recording folder."
 
 
 def valid_action(action):
@@ -34,7 +37,6 @@ def valid_action(action):
 class Controller:
     def __init__(self, window, home, data, options):
         from panel import Panel, Tray
-        from recorder import Recorder
         self.window = window
         self.home = home
         self.events = SimpleQueue()
@@ -52,10 +54,12 @@ class Controller:
         self.mode = saved_mode if saved_mode in ("app", "system", "mic") else "app"
         self.last_notice = ""
         self.capture_error = ""
-        self.archive = Archive(home, data, self.notice)
+        self.error_context = None
+        self.archive = Archive(home, data, self.notice, on_recovered=self.recording_recovered)
         self.history = None
         fixtures = (options.fixture_mic, options.fixture_call) if options.fixture_mic else None
-        self.recorder = Recorder(home, self.archive.recordings, fixtures, self.notice)
+        self.recorder = Recorder(home, self.archive.recordings, fixtures, self.notice,
+                                 command_error=self.capture_failed, unconfirmed_calls=self.archive.unconfirmed_calls)
         bitrate = self.settings.get("bitrate")
         if type(bitrate) is int and bitrate in (96, 128, 192):
             self.recorder.bitrate = bitrate
@@ -73,8 +77,10 @@ class Controller:
         self.saved_seconds = 0
         self.confirm_until = None
         self.save_unconfirmed = False
-        self.earlier_discards = set()
-        self.closing_discards = None
+        self.interrupted_calls = set()
+        self.discard_request = None
+        self.closing_discards = set()
+        self.previous_discard = None
         self.reported_warning = ""
         try:
             self.keys = options.hotkeys or parse_hotkeys(str(self.settings.get("keys", "F5,F4")))
@@ -121,14 +127,14 @@ class Controller:
         if self.hotkeys is not None:
             self.hotkeys.close()
             self.hotkeys = None
+        if self.last_notice.endswith("is unavailable. The panel buttons still work."):
+            self.last_notice = ""
         if enabled and not self.no_hotkeys:
             registration = Hotkeys(self.keys, self.events)
             if registration.error:
                 self.notice(registration.error)
             else:
                 self.hotkeys = registration
-                if self.last_notice.endswith("is unavailable. The panel buttons still work."):
-                    self.last_notice = ""
         self.panel.keys.set(bool(self.hotkeys))
         self.panel.update_shortcut()
 
@@ -138,6 +144,8 @@ class Controller:
             tray = getattr(self, "tray", None)
             if tray and tray.icon.visible and text.startswith(("Transcript ready", "Recording discarded",
                                                                "Transcript needs review", "Recording needs review",
+                                                               "Stop unconfirmed.", "Discard unconfirmed.",
+                                                               "Stop failed.", "Discard failed.",
                                                                "Transcription failed", "Transcription could not")):
                 try:
                     tray.icon.notify(text, "CallCapture")
@@ -169,20 +177,74 @@ class Controller:
         self.settings.update(changes)
         self.panel.set_keynames(self.keys)
 
+    def action_context(self):
+        rec = self.recorder
+        ready = rec.phase == "idle" or rec.phase.startswith("error:")
+        return rec.phase, rec.pending, self.source_problem() if ready else None
+
+    def clear_capture_error(self):
+        if self.last_notice == self.capture_error:
+            self.last_notice = ""
+        self.capture_error = ""
+        self.error_context = None
+
+    def capture_failed(self, text, *, temporary=False):
+        self.capture_error = text
+        self.error_context = self.action_context() if temporary else None
+        self.notice(text)
+        self.panel.show(activate=False)
+
+    def flag_interruption(self, *, require_file=False):
+        if self.save_unconfirmed:
+            return
+        try:
+            self.interrupted_calls = self.archive.new_interruptions()
+        except OSError:
+            self.interrupted_calls = set()
+            log.warning("Cannot identify the interrupted call", exc_info=True)
+        if self.interrupted_calls or not require_file:
+            self.recorder.interrupted = self.save_unconfirmed = True
+
+    def recording_recovered(self, source):
+        # Both History and the interruption dialog can finish a recovery.
+        # Older files should neither release nor prolong this interruption.
+        if not self.recorder.interrupted:
+            return
+        if self.interrupted_calls:
+            self.interrupted_calls.discard(source)
+            if self.interrupted_calls:
+                return
+        else:
+            # If the drive was unavailable at interruption, don't guess which
+            # call it was. Wait for a successful review with no calls left.
+            try:
+                if next(self.archive.interrupted(), None) is not None:
+                    return
+            except OSError:
+                log.warning("Cannot confirm remaining interruptions", exc_info=True)
+                return
+        self.recorder.interrupted = self.save_unconfirmed = False
+        self.recorder.dismiss_error()
+        self.clear_capture_error()
+
     def ui_action(self, action):
         try:
             self.dispatch(action)
         except (OSError, RuntimeError, ValueError) as error:
-            self.notice(str(error))
             if action in ("hotkey-toggle", "hotkey-discard", "toggle", "start", "save", "discard",
                           "sound-check", "discard-check", "reconnect"):
-                self.capture_error = str(error)
-                self.panel.show(activate=False)
+                self.capture_failed(str(error), temporary=isinstance(error, ActionUnavailable))
+            else:
+                self.notice(str(error))
+                if action.startswith(("mode-", "select-app:", "select-mic:")):
+                    # Tk already displayed the choice. Repeated rejections can
+                    # leave both the controller state and the render key equal.
+                    self.panel.update(self.state(), force=True)
 
     def require_idle(self):
         rec = self.recorder
         if rec.pending or rec.quitting or (rec.phase != "idle" and not rec.phase.startswith("error:")):
-            raise ValueError("Change sources or play a sound check when the recorder is ready.")
+            raise ActionUnavailable("Wait for the recorder to be ready before continuing.")
 
     def can_clean(self):
         rec = self.recorder
@@ -225,14 +287,14 @@ class Controller:
                 mic_id = identifier
         self.check.clear()
         self.saw_check = self.discarding_check = False
+        choices = dict(mode=mode, app_id=app_id, microphone_id=mic_id)
+        write_json(self.settings_path, {**self.settings, **choices})
+        self.settings.update(choices)
         self.mode = mode
         self.recorder.app_id = app_id
         self.recorder.microphone_id = mic_id
         self.last_notice = ""
-        self.capture_error = ""
-        self.settings.update(mode=self.mode, app_id=self.recorder.app_id,
-                             microphone_id=self.recorder.microphone_id)
-        write_json(self.settings_path, self.settings)
+        self.clear_capture_error()
 
     def dispatch(self, action):
         self.idle_refresh_at = 0
@@ -242,18 +304,32 @@ class Controller:
         if action in ("toggle", "start", "save", "discard", "discard-check", "sound-check"):
             rec = self.recorder
             rec.tick(self.mode)
+            self.observe_discard()
             ready = rec.phase == "idle" or rec.phase.startswith("error:")
             if action == "toggle":
                 if ready and rec.interrupted:
-                    self.save_unconfirmed = True
+                    self.flag_interruption()
                     raise ValueError("Save unconfirmed. Review the interrupted call or click Start for a new one.")
                 action = "save" if rec.phase in ("recording", "save delayed") else "start"
+            if action == "discard" and rec.phase == "idle":
+                if self.closing_discards:
+                    return  # The previous Discard just reached idle.
+                if self.hide_after_finish == "save" or self.confirm_until is not None:
+                    # The visible Discard button may be one heartbeat behind OBS.
+                    self.hide_after_finish = self.confirm_until = None
+                    if rec.command_unconfirmed or rec.interrupted:
+                        raise ValueError(DISCARD_UNCONFIRMED)
+                    raise ValueError(DISCARD_TOO_LATE)
             if action == "discard" and (rec.checking or ready and (self.saw_check or self.check.can_discard)):
                 action = "discard-check"
             if action == "discard-check":
                 if ready and not rec.pending and (self.check.can_discard or self.saw_check):
+                    unfinished = self.check.sample is None
                     self.check.clear()
                     self.saw_check = self.discarding_check = False
+                    self.clear_capture_error()
+                    if unfinished and not rec.interrupted:
+                        rec.dismiss_error()
                     self.notice("Sound check discarded.")
                     if shortcut:
                         self.hide_after_finish = None
@@ -264,8 +340,7 @@ class Controller:
                 if rec.checking and rec.pending and rec.pending[0] == "stop":
                     # Finish closing the MKV before erasing it. Never overwrite the pending Save.
                     self.discarding_check = True
-                    if shortcut:
-                        self.hide_after_finish = action
+                    self.hide_after_finish = action if shortcut else None
                     return
             if action in ("start", "sound-check") and ready:
                 self.hide_after_finish = None
@@ -274,22 +349,41 @@ class Controller:
                     self.panel.show(activate=False)
                 problem = self.source_problem()
                 if problem:
-                    raise ValueError(problem)
+                    raise ActionUnavailable(problem)
+                if action == "start":
+                    # A queued shortcut can arrive on the first idle heartbeat,
+                    # before the archive has had its first idle scan.
+                    self.archive.check_startup_interruptions()
                 self.check.stop_playback()
                 if getattr(self, "history", None):
                     self.history.stop_playback()
             if action == "sound-check":
                 self.require_idle()
                 self.check.clear()
-            if shortcut and action == "discard" and self.hide_after_finish != action:
-                self.earlier_discards = set(self.archive.files("discard"))
-                self.closing_discards = None
+            request = None
+            if action == "discard" and not ready and not self.discard_request:
+                request = self.archive.before_discard(live=rec.phase != "starting")
             self.recorder.dispatch(action, self.mode)
-            self.capture_error = ""
+            if request:
+                self.discard_request = request
+                self.closing_discards = set()
+            if action in ("start", "sound-check"):
+                self.closing_discards.clear()
+                self.previous_discard = None
+                # A queued Start can run in the very poll that discovered the
+                # outcome. Keep it visible without delaying the new call.
+                if (self.capture_error in (DISCARD_TOO_LATE, DISCARD_UNCONFIRMED)
+                        and (not self.last_state or self.last_state["capture_error"] != self.capture_error)):
+                    self.previous_discard = self.capture_error, time.monotonic() + 6
+            self.clear_capture_error()
             if action == "start":
                 self.save_unconfirmed = False
-            if shortcut and action in ("save", "discard", "discard-check"):
-                self.hide_after_finish = "save-check" if action == "save" and rec.checking else action
+                self.interrupted_calls = set()
+            if action in ("discard", "discard-check"):
+                # Discard can supersede a delayed Save, even from the panel.
+                self.hide_after_finish = action if shortcut else None
+            elif shortcut and action == "save" and rec.checking:
+                self.hide_after_finish = "save-check"
             if action == "save" and not rec.checking:
                 self.saved_seconds = max(0, int(time.time() - rec.started)) if rec.started else 0
                 self.hide_after_finish = "save"
@@ -338,7 +432,7 @@ class Controller:
         elif action == "history":
             from history import History
             if self.history is None:
-                self.history = History(self.window, self.archive, self.require_idle)
+                self.history = History(self.window, self.archive, self.require_idle, self.recorder.in_call)
             self.check.stop_playback()
             self.history.show()
         elif action in ("recordings", "transcripts"):
@@ -355,7 +449,7 @@ class Controller:
                 if backend.running(self.recorder.obs_root):
                     raise ValueError("The dedicated OBS is still running. Check its tray icon first.")
             self.recorder.attach()
-            self.capture_error = ""
+            self.clear_capture_error()
         elif action == "quit":
             if getattr(self, "model_download", None) and not self.model_download.done():
                 raise ValueError("Please let the multilingual model finish installing before quitting.")
@@ -391,11 +485,13 @@ class Controller:
     def state(self):
         rec = self.recorder
         now = time.monotonic()
+        previous = self.previous_discard
         return {**self.catalog, "phase": rec.phase, "mode": rec.meter_mode or self.mode,
                 "app_id": rec.app_id, "microphone_id": rec.microphone_id,
                 "saved_seconds": self.saved_seconds if self.confirm_until is not None else None,
                 "save_review": rec.save_review if self.confirm_until is not None else "",
                 "capture_error": self.capture_error, "interrupted": rec.interrupted,
+                "previous_discard": previous[0] if previous and now < previous[1] else "",
                 "save_unconfirmed": self.save_unconfirmed, "can_start": not self.source_problem(), "sound_check": rec.checking,
                 "can_replay_check": self.check.sample is not None and not self.check.cleanup_pending,
                 "can_discard_check": self.check.can_discard,
@@ -424,7 +520,58 @@ class Controller:
         else:
             self.notice("Sound check discarded.")
 
+    def observe_discard(self):
+        """Check the result before the archive can consume a receipt or a new call can start."""
+        request = self.discard_request
+        if request is None:
+            return
+        rec = self.recorder
+        if rec.command_unconfirmed or rec.phase == "offline" or rec.phase.startswith("error:"):
+            self.discard_request = None
+            return
+        if rec.started is not None:
+            request.live = True
+        if rec.phase != "idle" or rec.pending:
+            return
+        # An idle acknowledgment means OBS read the command. A delayed Save
+        # might already have closed the file by the time Discard arrived.
+        self.discard_request = None
+        try:
+            markers = self.archive.discard_receipts(request)
+        except (OSError, ValueError):
+            self.hide_after_finish = self.confirm_until = None
+            if self.archive.saved_before_discard(request):
+                self.capture_failed(DISCARD_TOO_LATE)
+            else:
+                self.flag_interruption(require_file=True)
+                self.capture_failed(DISCARD_UNCONFIRMED)
+            return
+        self.closing_discards = markers
+        if markers:
+            self.archive.next_scan = 0
+
     def settle_shortcut(self):
+        self.observe_discard()
+        if self.closing_discards:
+            # The receipt can be valid while Windows still has the MKV open.
+            # Apply the same error handling to the panel, tray and shortcut.
+            if self.closing_discards & self.archive.unreadable:
+                self.hide_after_finish = None
+                if self.capture_error != DISCARD_UNCONFIRMED:
+                    self.capture_failed(DISCARD_UNCONFIRMED)
+                return
+            if any(path.exists() for path in self.closing_discards):
+                return
+            # A receipt can disappear independently while the file is locked.
+            remaining = any(path.with_suffix("").exists() for path in self.closing_discards)
+            self.closing_discards.clear()
+            if remaining:
+                self.hide_after_finish = None
+                self.flag_interruption(require_file=True)
+                self.capture_failed(DISCARD_UNCONFIRMED)
+                return
+            if self.capture_error == DISCARD_UNCONFIRMED:
+                self.clear_capture_error()
         action = self.hide_after_finish
         if self.confirm_until is not None:
             if time.monotonic() >= self.confirm_until:
@@ -437,25 +584,14 @@ class Controller:
         rec = self.recorder
         if rec.command_unconfirmed or rec.phase.startswith("error:") or rec.phase in (
                 "offline", "connection lost", "stop unconfirmed"):
-            self.save_unconfirmed = action == "save"
             self.hide_after_finish = None
+            if not rec.command_unconfirmed and not rec.interrupted:
+                self.panel.show(activate=False)
             return
         if rec.phase != "idle" or rec.pending or self.saw_check:
             return
-        if action == "discard":
-            if self.closing_discards is None:
-                # Only wait for this call. Older receipts may need separate manual review.
-                self.closing_discards = set(self.archive.files("discard")) - self.earlier_discards
-                if self.closing_discards:
-                    self.archive.next_scan = 0
-            if self.closing_discards & self.archive.unreadable:
-                self.hide_after_finish = None
-                return
-            if any(path.exists() for path in self.closing_discards):
-                return
         self.hide_after_finish = None
         if action == "save":
-            rec.interrupted = False
             self.confirm_until = time.monotonic() + 3
             return
         if action == "discard-check" and self.check.can_discard:
@@ -473,20 +609,24 @@ class Controller:
         self.idle_refresh_at = 0
         try:
             self.recorder.tick(self.mode)
+            self.observe_discard()
             now = time.monotonic()
             rec = self.recorder
             if rec.interrupted and not self.save_unconfirmed:
-                self.save_unconfirmed = True
+                self.flag_interruption()
                 self.panel.show(activate=False)
             if now >= self.next_sources and rec.bound:
                 self.catalog = backend.read_sources(rec.control)
                 self.next_sources = now + 0.8
+            if self.error_context is not None and self.error_context != self.action_context():
+                self.clear_capture_error()
             if rec.checking:
                 self.saw_check = True
             elif self.saw_check and rec.phase == "idle":
                 self.finish_sound_check()
-            elif rec.phase.startswith("error:"):
-                self.saw_check = False
+            elif self.saw_check and rec.phase.startswith("error:"):
+                self.saw_check = self.discarding_check = False
+                self.check.failed()
             if rec.warning != self.reported_warning:
                 self.reported_warning = rec.warning
                 if rec.warning and self.tray and self.tray.icon.visible:

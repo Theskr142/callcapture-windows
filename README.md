@@ -4,7 +4,7 @@
 
 Choose a microphone and a running call app, record both sides on separate tracks, and save a timestamped transcript on your PC. A ten-second sound check lets you hear your choices before recording. You can also capture computer playback or use the microphone alone.
 
-[Download CallCapture 0.7.0 for Windows x64](https://github.com/Theskr142/callcapture-windows/releases/download/v0.7.0/CallCapture-for-Windows-0.7.0-x64.zip) · [SHA-256 checksum](https://github.com/Theskr142/callcapture-windows/releases/download/v0.7.0/CallCapture-for-Windows-0.7.0-x64.zip.sha256)
+[Download CallCapture 0.7.1 for Windows x64](https://github.com/Theskr142/callcapture-windows/releases/download/v0.7.1/CallCapture-for-Windows-0.7.1-x64.zip) · [SHA-256 checksum](https://github.com/Theskr142/callcapture-windows/releases/download/v0.7.1/CallCapture-for-Windows-0.7.1-x64.zip.sha256)
 
 [Watch the 15-second walkthrough](https://theskr142.github.io/#callcapture) · [Jump to installation](#install)
 
@@ -22,7 +22,7 @@ I used a fictional call and shortened the timing. Always get permission from eve
 ## Install
 
 1. Use **Windows 11 x64** or **Windows 10 x64 22H2**, a Direct3D 11-capable graphics adapter, a working Windows audio input and at least 2 GiB of free space for setup. Leave additional space for calls. Install **64-bit Python 3.12** with Tcl/Tk, pip and the Windows launcher. Keep that Python installation available. If setup reports a missing Visual C++ runtime, install the Microsoft x64 redistributable. [Python for Windows](https://www.python.org/downloads/windows/) · [Microsoft Visual C++ x64 runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe)
-2. Download the Windows x64 ZIP and its matching SHA-256 file above. In PowerShell, run `Get-FileHash .\CallCapture-for-Windows-0.7.0-x64.zip` and compare its hash with the checksum file. Use **Extract All**.
+2. Download the Windows x64 ZIP and its matching SHA-256 file above. In PowerShell, run `Get-FileHash .\CallCapture-for-Windows-0.7.1-x64.zip` and compare its hash with the checksum file. Use **Extract All**.
 3. Open the extracted folder and double-click **Setup.cmd**. Choose whether you want a Start menu shortcut, then select **Download and install**. Setup fetches a dedicated portable OBS Studio, hash-checked Python packages and an English speech model. The per-user install goes in `%LOCALAPPDATA%\CallCapture for Windows`. The release is unsigned.
 4. Select **Open CallCapture**. For later sessions use the Start menu shortcut or **Start CallCapture.cmd** in the installed folder. The compact recorder opens in the bottom-right corner of your primary display. The panel shows the timer, recording controls and two volume meters. The meters light up during a recording or sound check. **Settings** opens the source pickers, sound check, and shortcuts. **Done** returns to the small panel. Starting a call brings the compact recorder back to the corner. Closing the panel hides it in the tray.
 
@@ -57,7 +57,7 @@ Use **Sound check (10 s)** to record a short sample with the same routing as you
 
 The panel distinguishes a quiet source from a microphone, playback device or selected app that disappears. If a source disconnects during a call, check its warning. The recording continues with the available audio. You can reconnect the source or save the partial call and choose a different one. Verify the meters when audio resumes. App capture availability depends on what Windows and OBS can capture. Check the actual app and audio route before an important call.
 
-The tray icon stays available after a shortcut save or discard. Open it to change settings or run a sound check. Clicking Save also shows the three-second confirmation. Clicking Discard keeps the panel open. If saving or discarding needs attention, the panel stays visible.
+The tray icon stays available after a shortcut save or discard. Open it to change settings or run a sound check. Clicking Save also shows the three-second confirmation. Clicking Discard keeps the panel open. If saving or discarding needs attention, the panel stays visible. If a delayed Save finishes before Discard reaches the recorder, the panel warns you. The saved call stays in **Recent calls** and can still be transcribed.
 
 A lost audio source or a track that was never heard can produce an amber warning on the save confirmation. Check the saved audio when prompted. A quiet caller can also trigger a reminder during a call. If OBS unexpectedly stops, review the interruption or click **Start** to explicitly begin a new call. F5 alone cannot silently dismiss that interruption.
 
@@ -66,6 +66,8 @@ The app checks space before recording and periodically while recording. It warns
 ## Recordings and transcripts
 
 Choose **Recent calls** on the recorder or use the tray menu. Search titles and transcript text, select a call to read it, or click a timestamp to listen from that point. Use headphones. Starting a recording or sound check stops playback. Use **Ctrl+F** to focus search, **Ctrl+G** for the next match and **Ctrl+Shift+G** for the previous match. Refresh to see new results. A failed transcript can be retried individually, and unconfirmed calls can be reviewed for recovery.
+
+History lists a new recording after it closes. **Check files** means the recording’s save information is missing or inconsistent. Keep the original audio. Compare the matching files, including the `.mkv.ready` save receipt, with a backup. Choose **Refresh** after restoring the correct files.
 
 History reads existing dated folders on demand. Its search index lives in memory. Favorites and display titles live in `.callcapture/library.json` in your archive. Renaming a call keeps its original files and timestamps intact.
 
@@ -79,7 +81,7 @@ Open **Settings > Preferences > Transcription**. Changes apply to newly started 
 
 - Enable track labels for timestamped **[Mic]** and **[Call audio]** lines. Separate transcription of each input can take longer. People sharing one input share a label. Echo or speakerphone audio can appear on both tracks.
 - Enter up to 400 characters of local vocabulary hints for names, terms or brands. They can influence recognition but do not force spelling. The hints are stored in the local preferences file.
-- English uses **small.en** by default. To use another language or automatic detection, choose **Download model** for a one-time, hash-verified Whisper base download from Hugging Face (about 148 MB). Select a language and save. The worker stays offline. Auto detection can be unreliable on short, mixed or quiet speech. The interface remains in English.
+- English uses **small.en** by default. To use another language or automatic detection, choose **Download multilingual model** for a one-time, hash-verified Whisper base download from Hugging Face (about 148 MB). Select a language and save. The worker stays offline. Auto detection can be unreliable on short, mixed or quiet speech. The interface remains in English.
 
 Whisper can miss speech or get names and numbers wrong. Check the recording before relying on a transcript. Saved calls wait for transcription in the background. After an interruption, reopen CallCapture to resume unfinished work. Use **Retry transcripts** after correcting an error. Use **Settings > More > Review interrupted recordings** to select a closed call and its original audio mode. CallCapture checks the media before queuing a transcript. If necessary it tries to rebuild the audio tracks in a separate file. Keep the original for review. Some truncated files cannot be recovered.
 

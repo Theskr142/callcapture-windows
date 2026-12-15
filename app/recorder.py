@@ -22,8 +22,12 @@ MIN_FREE = 16 * 1024**2
 WARN_FREE = 256 * 1024**2
 
 
+class ActionUnavailable(ValueError):
+    """A temporary recorder or source state prevents the requested action."""
+
+
 class Recorder:
-    def __init__(self, home, recordings, fixtures, notice):
+    def __init__(self, home, recordings, fixtures, notice, *, command_error=None, unconfirmed_calls=None):
         self.home = home
         self.obs_root = home / "obs"
         self.control = home / "Control"
@@ -31,8 +35,11 @@ class Recorder:
         self.bitrate = 128
         self.fixtures = fixtures
         self.notice = notice
+        self.command_error = command_error or notice
+        self.unconfirmed_calls = unconfirmed_calls
         self.phase = "booting"
         self.reported = None
+        self.dismissed_error = None
         self.pending = None
         self.command_unconfirmed = False
         self.wait_discard = False
@@ -62,6 +69,23 @@ class Recorder:
         self.booted = time.monotonic()
         self.cleanup_pending = True
 
+    def in_call(self):
+        return self.phase in LIVE and not self.checking
+
+    def check_interruption(self):
+        if self.checking or self.interrupted:
+            return
+        if self.started is not None:
+            self.interrupted = True
+        elif self.live_before_dropout and self.unconfirmed_calls:
+            # OBS can already be writing the MKV while waiting for the first
+            # microphone sample. A preflight alone leaves no new file.
+            try:
+                self.interrupted = bool(self.unconfirmed_calls())
+            except OSError:
+                log.warning("Cannot check for an unfinished recording", exc_info=True)
+                self.interrupted = True
+
     def attach(self):
         identity = {"recordings": str(self.recordings.resolve()),
                     "fixtures": [str(p.resolve()) for p in self.fixtures] if self.fixtures else []}
@@ -73,6 +97,9 @@ class Recorder:
                 if not path.exists() or read_json(path) != identity:
                     raise ValueError("The dedicated OBS is already using a different capture configuration.")
             else:
+                # An attached instance has no Popen handle. Replacing it is the
+                # first point at which we know a lost live session really ended.
+                self.check_interruption()
                 backend.prepare(self.obs_root, self.home, self.recordings, synthetic=self.fixtures,
                                 bitrate=self.bitrate)
                 write_json(path, identity)
@@ -81,6 +108,9 @@ class Recorder:
             self.phase = "booting"
             self.pending = None
             self.wait_discard = False
+            self.command_unconfirmed = False
+            self.live_before_dropout = False
+            self.dismissed_error = None
             self.reported = None
             self.started = None
             self.booted = time.monotonic()
@@ -101,10 +131,20 @@ class Recorder:
         except OSError as error:
             log.exception("Cannot write OBS command %s", command)
             if command in ("stop", "discard", "discard-check"):
-                raise OSError("Stop failed. Recording may still be running. Check free space and try again.") from error
+                action = "Stop" if command == "stop" else "Discard"
+                raise OSError(f"{action} failed. Recording may still be running. "
+                              "Check free space and try again.") from error
             raise OSError("Command failed. Check free space and folder permissions.") from error
         self.pending = command, token, time.monotonic() + 7
         self.command_unconfirmed = False
+        self.dismissed_error = None
+
+    def dismiss_error(self):
+        # OBS repeats its last error until the next command. A resolved
+        # interruption should not become a new alert on every heartbeat.
+        if self.phase.startswith("error:"):
+            self.dismissed_error = self.phase
+            self.phase = "idle"
 
     def check_space(self, check, *, starting=False):
         # OBS writes sound checks and control files on the installation volume.
@@ -141,7 +181,7 @@ class Recorder:
             raise ValueError("CallCapture is closing.")
         phase = self.phase
         if not self.bound:
-            raise ValueError("Connect to the dedicated OBS recorder first.")
+            raise ActionUnavailable("Connect to the dedicated OBS recorder first.")
         if action == "toggle":
             action = "save" if phase in ("recording", "save delayed") else "start"
         if action == "discard" and self.checking:
@@ -150,7 +190,7 @@ class Recorder:
             if action in ("discard", "discard-check") and self.pending[0] in ("start", "check"):
                 self.wait_discard = True
                 return
-            raise ValueError("Wait for OBS to confirm the current action.")
+            raise ActionUnavailable("Wait for OBS to confirm the current action.")
         if action in ("start", "sound-check") and (phase == "idle" or phase.startswith("error:")):
             check = action == "sound-check"
             self.check_space(check, starting=True)
@@ -177,7 +217,7 @@ class Recorder:
             self.message("discard", mode)
             self.phase = "discarding"
         else:
-            raise ValueError(f"Cannot {action} while the recorder is {phase}.")
+            raise ActionUnavailable(f"Cannot {action} while the recorder is {phase}.")
 
     def shutdown(self):
         if self.phase in LIVE or self.pending:
@@ -270,8 +310,7 @@ class Recorder:
             self.heard_at = [None, None]
             self.phase = "connection lost" if self.live_before_dropout else "offline"
             if self.process is not None and self.process.poll() is not None:
-                if self.started is not None and not self.checking:
-                    self.interrupted = True
+                self.check_interruption()
                 self.bound = False
                 self.pending = None
                 self.wait_discard = False
@@ -281,6 +320,10 @@ class Recorder:
         self.last_status = now
         self.live_before_dropout = False
         self.reported = reported
+        if reported == self.dismissed_error:
+            reported = "idle"
+        else:
+            self.dismissed_error = None
         if self.pending:
             command, token, deadline = self.pending
             expected = {"start": {"starting", "recording"}, "check": {"starting", "recording"},
@@ -294,11 +337,18 @@ class Recorder:
             elif now > deadline:
                 self.pending = None
                 self.command_unconfirmed = True
-                if command == "stop" and not self.checking:
-                    self.interrupted = True
-                self.notice("OBS did not confirm the action. Check the panel before retrying.")
+                if command in ("stop", "discard", "discard-check"):
+                    action = "Stop" if command == "stop" else "Discard"
+                    self.command_error(f"{action} unconfirmed. Recording may still be running. "
+                                       "Check the recorder and try again.")
+                else:
+                    self.command_error("OBS did not confirm the action. Check the panel before retrying.")
             else:
                 return
+        # A missed request while still recording can be retried. Guard a
+        # return to idle without a confirmed end, even after a late heartbeat.
+        if reported == "idle" and self.command_unconfirmed and self.started is not None and not self.checking:
+            self.interrupted = True
         if reported != self.phase and reported.startswith("error:"):
             if not self.checking and (self.started is not None or "did not confirm a saved recording" in reported):
                 self.interrupted = True
@@ -311,7 +361,11 @@ class Recorder:
         if self.wait_discard and not self.pending:
             self.wait_discard = False
             if reported in ("starting", "recording"):
-                self.dispatch("discard", mode)
+                try:
+                    self.dispatch("discard", mode)
+                except (OSError, ValueError) as error:
+                    self.command_unconfirmed = True
+                    self.command_error(str(error))
         if reported == "recording":
             if self.started is None:
                 # Only restore a previous timer on attaching to an in-flight

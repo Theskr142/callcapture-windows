@@ -1,5 +1,6 @@
 """Durable recording receipts, transcript recovery, and local controller messages."""
 
+from dataclasses import dataclass
 import json
 import logging
 import os
@@ -39,6 +40,18 @@ def write_json(path, data):
 
 def read_json(path):
     return json.loads(path.read_text(encoding="utf-8"))
+
+
+def read_completion(marker):
+    """Use the same save decision for History, initial transcription and retries."""
+    with marker.open(encoding="utf-8") as stream:
+        text = stream.read(2049)
+    lines = text.splitlines()
+    if (len(text) > 2048 or len(lines) not in (2, 3) or lines[0] != "OBS stopped"
+            or lines[1] not in ("browser", "app", "system", "mic-only")
+            or len(lines) == 3 and (lines[1] != "app" or not lines[2].isprintable() or len(lines[2]) > 260)):
+        raise ValueError("Invalid recording completion receipt")
+    return ("mic" if lines[1] == "mic-only" else lines[1], *lines[2:])
 
 
 def current_status(home):
@@ -95,16 +108,26 @@ def validate_location(home, location):
     return folder
 
 
+@dataclass
+class DiscardRequest:
+    sources: set[Path]
+    earlier: set[Path] | None
+    live: bool
+
+
 class Archive:
-    def __init__(self, home, data, notice):
+    def __init__(self, home, data, notice, *, on_recovered=None):
         self.home = home
         self.recordings = (data / "Recordings").resolve()
         self.transcripts = (data / "Transcripts").resolve()
         self.notice = notice
+        self.on_recovered = on_recovered
         self.worker = self.job = None
         self.next_scan = 0
+        self.retry_after = {}
         self.failed_count = 0
         self.check_interrupted = True
+        self.known_interruptions = set()
         self.unreadable = set()
         for folder in (self.recordings, self.transcripts, home / "logs"):
             folder.mkdir(parents=True, exist_ok=True)
@@ -117,6 +140,7 @@ class Archive:
         # directory at a time instead of resolving three paths for every old call.
         # This snapshot only skips work. Every possible job still goes through paths().
         previous_day = None
+        deferred = []
         for marker in self.files("ready"):
             day = marker.parent.name
             if day != previous_day:
@@ -131,7 +155,18 @@ class Archive:
                 except OSError:
                     pass  # Missing or unreadable folders take the usual per-receipt path.
             if marker.name[:-len(".mkv.ready")] + ".txt" not in finished:
-                yield marker
+                if marker in self.retry_after:
+                    deferred.append(marker)
+                else:
+                    yield marker
+        # Give other calls a turn even when the next scan runs after a
+        # backoff has elapsed. Drop jobs completed elsewhere in the meantime.
+        self.retry_after = {marker: self.retry_after[marker] for marker in deferred}
+        for marker in sorted(deferred, key=self.retry_after.get):
+            if self.retry_after[marker] > time.monotonic():
+                break
+            del self.retry_after[marker]
+            yield marker
 
     def paths(self, marker):
         source = marker.with_suffix("")
@@ -149,15 +184,57 @@ class Archive:
             log.exception("Unreadable or invalid recording receipt: %s", marker.name)
             self.notice("A recording receipt needs review. See the application log.")
 
+    def before_discard(self, live):
+        # A live call normally has a file but no receipt yet. Preflight
+        # cancellation can finish without creating either one.
+        try:
+            sources = self.unconfirmed_calls()
+            earlier = set() if sources else set(self.files("discard"))
+            return DiscardRequest(sources, earlier, live)
+        except OSError:
+            # Still send the stop command. Do not claim an older receipt.
+            log.warning("Cannot identify the call before Discard", exc_info=True)
+            return DiscardRequest(set(), None, live)
+
+    def saved_before_discard(self, request):
+        if len(request.sources) != 1:
+            return False
+        source, = request.sources
+        ready = source.with_suffix(".mkv.ready")
+        try:
+            self.paths(ready)
+            read_completion(ready)
+            return source.is_file() and not source.with_suffix(".mkv.discard").exists()
+        except (OSError, ValueError):
+            return False
+
+    def discard_receipts(self, request):
+        if request.earlier is None:
+            raise ValueError("Unknown recording at discard")
+        if request.sources:
+            markers = {source.with_suffix(".mkv.discard") for source in request.sources}
+        else:
+            markers = set(self.files("discard")) - request.earlier
+        if not markers and (request.live or self.unconfirmed_calls()):
+            raise ValueError("Missing discard receipt")
+        for marker in markers:
+            self.discard_source(marker)
+        return markers
+
+    def discard_source(self, marker):
+        source, target = self.paths(marker)
+        if (marker.read_text(encoding="utf-8").splitlines() != ["CallCapture F4 discard"]
+                or target.exists() or target.with_suffix(".txt.lock").exists()
+                or any(source.with_suffix(".mkv." + tag).exists() for tag in
+                       ("ready", "failed", "no-transcript", "no-audio", "recovered", "recycled"))):
+            raise ValueError("Conflicting discard receipt")
+        return source
+
     def process_discards(self):
         for marker in self.files("discard"):
             try:
-                source, target = self.paths(marker)
-                if (marker.read_text(encoding="utf-8").splitlines() != ["CallCapture F4 discard"]
-                        or target.exists() or target.with_suffix(".txt.lock").exists()
-                        or any(source.with_suffix(".mkv." + tag).exists() for tag in
-                               ("ready", "failed", "no-transcript", "no-audio", "recovered", "recycled"))):
-                    raise ValueError("Conflicting discard receipt")
+                source = self.discard_source(marker)
+                self.unreadable.discard(marker)
                 if delete_when_closed(source):
                     marker.unlink()
                     self.notice("Recording discarded.")
@@ -171,7 +248,11 @@ class Archive:
         source, target = self.job
         self.worker = self.job = None
         if code == 75:
-            self.next_scan = time.monotonic() + 4
+            retry = time.monotonic() + 4
+            self.retry_after[source.with_suffix(".mkv.ready")] = retry
+            # The worker also returns 75 for an installation-wide lock.
+            # Retain the global backoff unless this output is busy.
+            self.next_scan = 0 if target.with_suffix(".txt.lock").exists() else retry
         elif code == 0 and target.is_file():
             try:
                 with target.open(encoding="utf-8") as stream:
@@ -213,16 +294,14 @@ class Archive:
     def tick(self, allow_discard):
         if self.worker is not None:
             self.finish_worker()
+        if allow_discard:
+            self.check_startup_interruptions()
         if time.monotonic() < self.next_scan:
             return
         self.next_scan = time.monotonic() + 2
         if allow_discard:
             self.process_discards()
         self.failed_count = sum(1 for _ in self.retryable())
-        if self.check_interrupted and allow_discard:
-            self.check_interrupted = False
-            if next(self.interrupted(), None):
-                self.notice("Recording needs review. Open Settings → More → Review interrupted recordings.")
         if self.worker is not None:
             return
         for marker in self.pending_receipts():
@@ -231,13 +310,9 @@ class Archive:
                 if (target.exists() or not source.is_file() or source.with_suffix(".mkv.failed").exists()
                         or source.with_suffix(".mkv.discard").exists()):
                     continue
-                lines = marker.read_text(encoding="utf-8").splitlines()
-                if (len(lines) not in (2, 3) or lines[0] != "OBS stopped"
-                        or lines[1] not in ("browser", "app", "system", "mic-only")
-                        or len(lines) == 3 and (lines[1] != "app" or not lines[2].isprintable()
-                                               or len(lines[2]) > 260)):
-                    raise ValueError("Invalid recording completion receipt")
-                self.start_worker(source, target, "mic" if lines[1] == "mic-only" else lines[1], *lines[2:])
+                details = read_completion(marker)
+                self.unreadable.discard(marker)
+                self.start_worker(source, target, *details)
                 return
             except (OSError, ValueError):
                 self.inspect_error(marker)
@@ -250,6 +325,8 @@ class Archive:
                 if (marker.is_file() and source.is_file() and not target.exists()
                         and ready.is_file() and ready.resolve() == ready
                         and not source.with_suffix(".mkv.discard").exists()):
+                    read_completion(ready)
+                    self.unreadable.discard(marker)
                     yield source
             except (OSError, ValueError):
                 self.inspect_error(marker)
@@ -290,11 +367,35 @@ class Archive:
                     except (OSError, ValueError):
                         continue
 
+    def check_startup_interruptions(self):
+        if not self.check_interrupted:
+            return
+        self.check_interrupted = False
+        try:
+            if self.new_interruptions():
+                self.notice("Recording needs review. Open Settings → More → Review interrupted recordings.")
+        except OSError:
+            log.warning("Cannot check for earlier interruptions", exc_info=True)
+
+    def unconfirmed_calls(self):
+        """Find new files without consuming the baseline used during recovery."""
+        return set(self.interrupted()) - self.known_interruptions
+
+    def new_interruptions(self):
+        """Compare with the last idle startup or interruption, never scan on each Start."""
+        current = set(self.interrupted())
+        added = current - self.known_interruptions
+        self.known_interruptions = current
+        return added
+
     def recover(self, source, mode):
         from recovery import recover
         queued = recover(self, source, mode)
         self.next_scan = 0
+        self.known_interruptions.discard(source)
         self.notice("Recovered for transcription · " + queued.stem)
+        if self.on_recovered:
+            self.on_recovered(source)
 
     def review_interrupted(self, window, mode):
         from recovery import review
