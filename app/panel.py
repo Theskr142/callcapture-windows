@@ -9,7 +9,7 @@ import pystray
 
 import theme
 from theme import ACCENT, AMBER, DANGER, INK, MINT, MUTED, NAVY, PAPER, RED, SOFT, SUBTLE, WHITE, icon, px
-from windows import APP_ICON, dock_panel, user32
+from windows import APP_ICON, display_work_area, dock_panel, user32
 
 
 MODES = {"app": "Microphone + one app", "system": "Microphone + computer audio",
@@ -55,9 +55,9 @@ class Tray:
             return pystray.MenuItem(label, select, default=default)
         self.icons = {status: badge(status) for status in ICON_COLORS}
         menu = pystray.Menu(
-            item("Open recording panel", "show", True), item("Start / save recording", "toggle"),
-            item("Discard recording", "discard"), pystray.Menu.SEPARATOR,
-            item("Recent calls", "history"), item("Open recordings", "recordings"), item("Open transcripts", "transcripts"),
+            item("Open recording panel", "show", True), item("Recent calls", "history"), pystray.Menu.SEPARATOR,
+            item("Start / save recording", "toggle"), item("Discard recording", "discard"), pystray.Menu.SEPARATOR,
+            item("Open recordings", "recordings"), item("Open transcripts", "transcripts"),
             item("Storage", "storage"), item("Retry failed transcripts", "retry"), item("Reconnect recorder", "reconnect"),
             pystray.Menu.SEPARATOR, item("Quit CallCapture", "quit"))
         self.icon = pystray.Icon("CallCapture.Windows", self.icons["busy"], "CallCapture", menu)
@@ -137,9 +137,11 @@ class SourcePicker:
 
 
 class Panel:
-    def __init__(self, root, command, mode, keynames):
+    def __init__(self, root, command, mode, keynames, display=""):
         self.root = root
         self.command = command
+        self.display = display if isinstance(display, str) else ""
+        self.work = None
         self.keynames = keynames
         self.expanded = self.checking = self.has_check = self.pinned = False
         self.render_key = self.docked_at = None
@@ -240,6 +242,7 @@ class Panel:
         self.recent = ttk.Button(nav, text=" Recent calls", style="Nav.TButton", compound="left",
                                  image=icon(root, "history", 17, MUTED), command=lambda: command("history"))
         self.recent.pack(side="left")
+        root.bind("<Control-h>", lambda event: (command("history"), "break")[1])
         self.settings_button = ttk.Button(nav, text=" Settings", style="Nav.TButton", compound="left",
                                           image=icon(root, "settings", 17, MUTED),
                                           command=lambda: self.set_expanded(not self.expanded))
@@ -248,8 +251,11 @@ class Panel:
                                    image=icon(root, "keyboard", 17, ACCENT), command=self.shortcut_action)
         self.shortcut.pack(side="right")
 
-        self.settings_view = theme.ScrollBody(root, lambda: root.winfo_screenheight() - 110 -
-                                               sum(w.winfo_reqheight() for w in (header, meters, buttons, nav)))
+        def settings_height():
+            available = self.work.bottom - self.work.top if self.work is not None else root.winfo_screenheight()
+            return available - 68 - sum(w.winfo_reqheight() for w in (header, meters, buttons, nav))
+
+        self.settings_view = theme.ScrollBody(root, settings_height)
         self.settings_frame = body = self.settings_view.body
         body.configure(padx=pad, pady=10)
         top = tk.Frame(body, bg=WHITE)
@@ -353,7 +359,10 @@ class Panel:
 
     def place(self, previous=None):
         try:
-            self.docked_at = dock_panel(int(self.root.frame(), 16), self.root.winfo_pixels("0.125i"), previous)
+            if previous is None:
+                self.work = display_work_area(self.display)
+            self.docked_at = dock_panel(int(self.root.frame(), 16), self.root.winfo_pixels("0.125i"), previous,
+                                        work=self.work)
         except OSError:
             self.docked_at = None
             logging.getLogger("callcapture").exception("Could not position the recording panel")
@@ -406,6 +415,7 @@ class Panel:
             self.place()
         if activate:
             self.root.deiconify()
+            self.root.lift()
         else:
             # SW_SHOWNOACTIVATE restores a hidden or minimized recorder without taking typing focus.
             user32.ShowWindow(int(self.root.frame(), 16), 4)

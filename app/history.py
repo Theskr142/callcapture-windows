@@ -12,6 +12,7 @@ from library import Library, STAMP, checked_path, match_spans, set_metadata, tim
 from panel import MODES
 from playback import Playback, duration
 from theme import ACCENT, DANGER, INK, LINE, MUTED, PAPER, SOFT, WHITE, configure, header, icon
+from windows import display_work_area, show_dialog, show_in_folder
 
 
 def clock(seconds):
@@ -71,11 +72,12 @@ class History:
         self.in_call = in_call
         self.window = self.player = None
 
-    def show(self):
+    def show(self, display=""):
+        work = display_work_area(display)
         if self.window is not None:
-            self.window.deiconify()
-            self.window.lift()
+            show_dialog(self.window, work)
             self.refresh()
+            self.focus_search()
             return
         self.window = win = tk.Toplevel(self.parent)
         win.withdraw()
@@ -98,7 +100,11 @@ class History:
         self.search_timer = None
         self.query = tk.StringVar(win)
         self.favorites = tk.BooleanVar(win)
-        self._layout()
+        self._layout(work)
+        # Handle these before the widget's own arrows can move the selection or seek.
+        for widget in (win, self.search_box, self.listing, self.text, self.seek):
+            widget.bind("<Alt-Up>", lambda event: self.step_call(-1))
+            widget.bind("<Alt-Down>", lambda event: self.step_call(1))
         self.closed = Event()
         self.requests = SimpleQueue()
         self.results = SimpleQueue()
@@ -106,20 +112,21 @@ class History:
                name="Call library", daemon=True).start()
         self.refresh()
         self.timer = win.after(100, self.poll)
-        win.deiconify()
+        show_dialog(win, work)
         self.search_box.focus_set()
 
-    def _layout(self):
+    def _layout(self, work):
         win = self.window
         unit = win.winfo_fpixels("1i") / 96
-        width = min(round(1080 * unit), win.winfo_screenwidth() - 48)
-        height = min(round(700 * unit), win.winfo_screenheight() - 96)
+        width = min(round(1080 * unit), work.right - work.left - 48)
+        height = min(round(700 * unit), work.bottom - work.top - 56)
         win.geometry(f"{width}x{height}")
         win.minsize(min(width, round(820 * unit)), min(height, round(450 * unit)))
         win.configure(bg=PAPER)
         tight = height < 540 * unit
         gap = round((6 if tight else 12) * unit)
-        header(win, "Call history", "" if tight else "Search by name, date (YYYY-MM-DD) or transcript. Click a timestamp to listen.",
+        header(win, "Call history", "" if tight else "Search by name, date (YYYY-MM-DD) or transcript. "
+               "Alt+↑ / Alt+↓ changes calls. Click a timestamp to listen.",
                icon="history").pack(fill="x")
         toolbar = tk.Frame(win, bg=WHITE, padx=14, pady=gap)
         toolbar.pack(fill="x")
@@ -192,8 +199,13 @@ class History:
         self.title = tk.Label(top, bg=WHITE, fg=INK, anchor="w", width=1, font=self.title_font)
         self.title.pack(fill="x", expand=True)
         self.title.bind("<Configure>", self.fit_title)
-        self.subtitle = tk.Label(self.content, bg=WHITE, fg=MUTED, anchor="w", font=("Segoe UI", 10))
-        self.subtitle.pack(fill="x", pady=(1, gap))
+        info = tk.Frame(self.content, bg=WHITE)
+        info.pack(fill="x", pady=(1, gap))
+        self.reveal = ttk.Button(info, text=" Show in folder", image=icon(win, "folder", 16), compound="left",
+                                 style="Quiet.TButton", command=self.reveal_call)
+        self.reveal.pack(side="right")
+        self.subtitle = tk.Label(info, bg=WHITE, fg=MUTED, anchor="w", font=("Segoe UI", 10), width=1)
+        self.subtitle.pack(side="left", fill="x", expand=True)
 
         controls = tk.Frame(self.content, bg=PAPER, padx=8, pady=7)
         controls.pack(fill="x")
@@ -276,6 +288,17 @@ class History:
     def focus_list(self, event):
         if self.calls:
             self.listing.focus_set()
+        return "break"
+
+    def step_call(self, direction):
+        """Move within the visible results, without starting playback or changing the search."""
+        current = self.listing.focus()
+        if current:
+            target = self.listing.prev(current) if direction < 0 else self.listing.next(current)
+            if target:
+                self.listing.selection_set(target)
+                self.listing.focus(target)
+                self.listing.see(target)
         return "break"
 
     def toggle_key(self, event):
@@ -533,6 +556,14 @@ class History:
             os.startfile(checked_path(self.selected.transcript))
         except (OSError, ValueError) as error:
             self.note.configure(text=str(error))
+
+    def reveal_call(self):
+        call = self.selected
+        if call:
+            try:
+                show_in_folder(checked_path(call.source or call.transcript))
+            except (OSError, ValueError) as error:
+                self.note.configure(text=str(error))
 
     def retry_or_recover(self):
         call = self.selected

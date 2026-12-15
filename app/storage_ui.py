@@ -5,6 +5,7 @@ from tkinter import messagebox, ttk
 
 import theme
 from storage import DAYS, Rules, apply, hours, preview, usage
+from windows import display_work_area, show_dialog
 
 
 PERIODS = ("Keep forever",) + tuple(f"{days} days" for days in DAYS[1:])
@@ -17,16 +18,16 @@ def amount(value):
         value /= 1024
 
 
-def show_storage(window, retention, bitrate=128, settings=None):
+def show_storage(window, retention, bitrate=128, settings=None, *, display=""):
+    work = display_work_area(display)
     if not retention.dashboard:
-        retention.dashboard = Dashboard(window, retention, bitrate, settings)
-    retention.dashboard.win.deiconify()
-    retention.dashboard.win.lift()
+        retention.dashboard = Dashboard(window, retention, bitrate, settings, work)
+    show_dialog(retention.dashboard.win, work)
     return retention.dashboard
 
 
 class Dashboard:
-    def __init__(self, parent, retention, bitrate, settings):
+    def __init__(self, parent, retention, bitrate, settings, work):
         self.service = retention
         self.archive = retention.archive
         self.root = self.archive.recordings.parent
@@ -38,7 +39,7 @@ class Dashboard:
         win.protocol("WM_DELETE_WINDOW", self.close)
         win.bind("<Escape>", lambda event: self.close())
         theme.configure(win)
-        available = win.winfo_screenheight() - 96
+        available = work.bottom - work.top - 56
         self.compact = available < theme.px(win, 410)
         header = theme.header(win, "Storage", "Check available space and manage older calls.", icon="storage")
         header.pack(fill="x")
@@ -54,7 +55,7 @@ class Dashboard:
         self.tabs.pack(fill="both", expand=True, padx=14, pady=(0 if self.compact else 12, 0))
         self.submit(self.measure, usage, self.archive)
         win.update_idletasks()
-        width = min(win.winfo_screenwidth() - 50, max(win.winfo_pixels("7i"), win.winfo_reqwidth()))
+        width = min(work.right - work.left - 50, max(win.winfo_pixels("7i"), win.winfo_reqwidth()))
         height = min(available, win.winfo_reqheight())
         # The native title bar identifies the window even on small displays.
         chrome = win.winfo_reqheight() - self.tabs.winfo_reqheight()

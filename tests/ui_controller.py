@@ -16,7 +16,7 @@ import uuid
 ROOT = Path(__file__).resolve().parents[1]
 sys.path[:0] = [str(ROOT), str(ROOT / "app")]
 from recorder import Recorder
-from runtime import Archive, current_status, send_action, write_json
+from runtime import Archive, current_status, read_json, send_action, write_json
 from main import Controller
 from soundcheck import SoundCheck, check_result
 from windows import Hotkeys, Instance, kernel, user32
@@ -1064,6 +1064,107 @@ class RecorderWindowTests(unittest.TestCase):
                 self.assertFalse(self.app.capture_error)
                 self.assertEqual(self.panel.status["text"], "Ready to record")
                 self.assertFalse(self.panel.primary.instate(["disabled"]))
+
+    def test_saved_display_survives_disconnect_and_reconnect(self):
+        from windows import display_work_area
+        screen = SimpleNamespace(name=r"\\.\DISPLAY7", flags=0, monitor=wintypes.RECT(0, 0, 1024, 768),
+                                 work=wintypes.RECT(0, 0, 1024, 700))
+        displays = {"desk": screen}
+        self.enterContext(patch("windows.connected_displays", return_value=displays))
+        write_json(self.prefs, {"mode": "mic", "hotkeys": True, "display": "desk"})
+        self.open_panel()
+
+        def check_corner(work):
+            self.root.update()
+            rect = wintypes.RECT()
+            self.assertTrue(user32.GetWindowRect(int(self.root.frame(), 16), ctypes.byref(rect)))
+            margin = self.root.winfo_pixels("0.125i")
+            self.assertEqual((rect.right, rect.bottom), (work.right - margin, work.bottom - margin))
+
+        check_corner(screen.work)
+        displays.clear()
+        self.app.hide()
+        self.app.dispatch("show")
+        check_corner(display_work_area())
+        self.app.dispatch("options")
+        self.assertIn("disconnected", self.app.display_choice.get())
+        self.app.save_button.invoke()
+        self.assertEqual(read_json(self.prefs)["display"], "desk")
+        displays["desk"] = screen
+        self.app.hide()
+        self.panel.show(activate=False)
+        check_corner(screen.work)
+        self.app.dispatch("options")
+        self.assertIn("Display 7", self.app.display_choice.get())
+        self.app.display_choice.current(0)
+        self.app.save_button.invoke()
+        check_corner(display_work_area())
+        self.assertEqual(read_json(self.prefs)["display"], "")
+        self.app.dispatch("options")
+        self.app.display_choice.current(1)
+        self.app.save_button.invoke()
+        check_corner(screen.work)
+        self.assertEqual(read_json(self.prefs)["display"], "desk")
+        self.assertEqual(self.app.mode, "mic")
+        self.register.assert_called_once()
+        self.assertFalse(self.errors)
+
+    def test_display_can_be_reverted_after_sign_in_change_fails(self):
+        from tkinter import ttk
+        self.open_panel()
+        choices = {"": "Windows primary display", "desk": "Display 2"}
+        with patch("options.display_choices", return_value=choices):
+            self.app.dispatch("options")
+        picker = self.app.display_choice
+        sign_in = next(w for w in picker.master.winfo_children()
+                       if isinstance(w, ttk.Checkbutton) and "sign in" in w["text"])
+        picker.current(1)
+        sign_in.invoke()
+        with patch("options.set_startup", side_effect=OSError("Synthetic failure")), \
+                patch("tkinter.messagebox.showerror") as error:
+            self.app.save_button.invoke()
+            error.assert_called_once()
+        self.assertEqual(read_json(self.prefs)["display"], "desk")
+        self.assertTrue(self.app.options.winfo_exists())
+        picker.current(0)
+        sign_in.invoke()
+        self.app.save_button.invoke()
+        self.assertFalse(self.app.options.winfo_exists())
+        self.assertEqual(read_json(self.prefs)["display"], "")
+        self.assertEqual(self.panel.display, "")
+        self.assertFalse(self.errors)
+
+    def test_recent_calls_from_keyboard_and_tray_follow_recorder_display(self):
+        screen = SimpleNamespace(work=wintypes.RECT(10, 20, 1040, 720))
+        self.enterContext(patch("windows.connected_displays", return_value={"desk": screen}))
+        write_json(self.prefs, {"mode": "mic", "hotkeys": False, "display": "desk"})
+        self.open_panel()
+        self.panel.recent.focus_force()
+        self.root.update()
+        self.panel.recent.event_generate("<Control-h>")
+        self.root.update()
+        view = self.app.history
+        self.assertIsNotNone(view)
+        dialog = view.window
+
+        def check_history():
+            self.root.update()
+            frame = wintypes.RECT()
+            self.assertTrue(dialog.winfo_viewable())
+            self.assertTrue(user32.GetWindowRect(int(dialog.frame(), 16), ctypes.byref(frame)))
+            self.assertLessEqual(abs(frame.left + frame.right - screen.work.left - screen.work.right), 2)
+            self.assertLessEqual(abs(frame.top + frame.bottom - screen.work.top - screen.work.bottom), 2)
+
+        check_history()
+        dialog.iconify()
+        self.app.hide()
+        self.poll("idle", action="history")
+        self.assertIs(view.window, dialog)
+        check_history()
+        self.assertFalse(self.root.winfo_viewable())
+        self.assertFalse(self.rec.pending)
+        self.register.assert_not_called()
+        self.assertFalse(self.errors)
 
     def test_history_excludes_live_file_then_shows_closed_call(self):
         self.open_panel(idle=False)

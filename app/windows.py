@@ -176,9 +176,20 @@ def bind_taskbar_relaunch(window):
 
 class MonitorInfo(ctypes.Structure):
     _fields_ = [("size", wintypes.DWORD), ("monitor", wintypes.RECT), ("work", wintypes.RECT),
-                ("flags", wintypes.DWORD)]
+                ("flags", wintypes.DWORD), ("name", wintypes.WCHAR * 32)]
 
 
+class DisplayDevice(ctypes.Structure):
+    _fields_ = [("size", wintypes.DWORD), ("name", wintypes.WCHAR * 32), ("label", wintypes.WCHAR * 128),
+                ("flags", wintypes.DWORD), ("identity", wintypes.WCHAR * 128), ("key", wintypes.WCHAR * 128)]
+
+
+MonitorCallback = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HMONITOR, wintypes.HDC,
+                                    ctypes.POINTER(wintypes.RECT), wintypes.LPARAM)
+user32.EnumDisplayMonitors.argtypes = (wintypes.HDC, ctypes.POINTER(wintypes.RECT), MonitorCallback, wintypes.LPARAM)
+user32.EnumDisplayDevicesW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(DisplayDevice), wintypes.DWORD)
+user32.SetThreadDpiAwarenessContext.argtypes = (ctypes.c_void_p,)
+user32.SetThreadDpiAwarenessContext.restype = ctypes.c_void_p
 user32.MonitorFromWindow.argtypes = (wintypes.HWND, wintypes.DWORD)
 user32.MonitorFromWindow.restype = wintypes.HANDLE
 user32.GetMonitorInfoW.argtypes = (wintypes.HANDLE, ctypes.POINTER(MonitorInfo))
@@ -188,25 +199,125 @@ user32.SetWindowPos.argtypes = (wintypes.HWND, wintypes.HWND, ctypes.c_int, ctyp
 user32.ShowWindow.argtypes = (wintypes.HWND, ctypes.c_int)
 
 
-def dock_panel(hwnd, margin, previous=None):
-    """Place the outer window inside the primary work area, including title bar and borders."""
-    frame = wintypes.RECT()
-    if not user32.GetWindowRect(hwnd, ctypes.byref(frame)):
-        raise ctypes.WinError(ctypes.get_last_error())
-    current = (frame.left, frame.top)
-    if previous is not None and current != previous:
-        return None  # The user dragged the panel. Leave it there until it is reopened.
+def connected_displays():
+    """Map monitor interfaces to current coordinates. Windows can reassign DISPLAY numbers."""
+    handles = []
+
+    @MonitorCallback
+    def collect(handle, dc, rect, data):
+        handles.append(handle)
+        return True
+
+    user32.EnumDisplayMonitors(None, None, collect, 0)
+    displays = {}
+    for handle in handles:
+        info = MonitorInfo(size=ctypes.sizeof(MonitorInfo))
+        if not user32.GetMonitorInfoW(handle, ctypes.byref(info)):
+            continue
+        device = DisplayDevice(size=ctypes.sizeof(DisplayDevice))
+        # EDD_GET_DEVICE_INTERFACE_NAME. Some virtual displays only have a GDI name.
+        user32.EnumDisplayDevicesW(info.name, 0, ctypes.byref(device), 1)
+        identity = (device.identity or info.name).casefold()
+        displays[hashlib.sha256(identity.encode("utf-8")).hexdigest()] = info
+    return displays
+
+
+def display_choices():
+    """Use physical resolution for labels only. Tk positions use the original DPI context."""
+    choices = {"": "Windows primary display"}
+    previous = user32.SetThreadDpiAwarenessContext(-4)  # PER_MONITOR_AWARE_V2
+    try:
+        for key, info in connected_displays().items():
+            rect = info.monitor
+            name = info.name.removeprefix("\\\\.\\").capitalize()
+            name = name.replace("Display", "Display ")
+            size = f"{rect.right - rect.left} × {rect.bottom - rect.top}"
+            choices[key] = f"{name}  ·  {size}" + ("  ·  Primary" if info.flags & 1 else "")
+    finally:
+        if previous:
+            user32.SetThreadDpiAwarenessContext(previous)
+    return choices
+
+
+def display_work_area(display=""):
+    """Use the primary screen temporarily if a preferred monitor is disconnected."""
+    if isinstance(display, str) and display:
+        info = connected_displays().get(display)
+        if info:
+            return info.work
     primary = user32.MonitorFromWindow(None, 1)  # MONITOR_DEFAULTTOPRIMARY
     info = MonitorInfo(size=ctypes.sizeof(MonitorInfo))
     if not primary or not user32.GetMonitorInfoW(primary, ctypes.byref(info)):
         raise ctypes.WinError(ctypes.get_last_error())
-    x = max(info.work.left, info.work.right - margin - (frame.right - frame.left))
-    y = max(info.work.top, info.work.bottom - margin - (frame.bottom - frame.top))
+    return info.work
+
+
+def _frame(hwnd):
+    frame = wintypes.RECT()
+    if not user32.GetWindowRect(hwnd, ctypes.byref(frame)):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return frame
+
+
+def _move(hwnd, x, y):
+    # SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE. Native coordinates allow negative origins.
+    if not user32.SetWindowPos(hwnd, None, x, y, 0, 0, 0x0015):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def dock_panel(hwnd, margin, previous=None, *, work=None):
+    """Fit the outer window inside the display work area, including title bar and borders."""
+    frame = _frame(hwnd)
+    current = (frame.left, frame.top)
+    if previous is not None and current != previous:
+        return None  # The user dragged the panel. Leave it there until it is reopened.
+    if work is None:
+        work = display_work_area()
+    x = max(work.left, work.right - margin - (frame.right - frame.left))
+    y = max(work.top, work.bottom - margin - (frame.bottom - frame.top))
     if (x, y) != current:
-        # SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE
-        if not user32.SetWindowPos(hwnd, None, x, y, 0, 0, 0x0015):
-            raise ctypes.WinError(ctypes.get_last_error())
+        _move(hwnd, x, y)
     return x, y
+
+
+def show_dialog(window, work):
+    """Bring a requested window back on screen without disturbing an existing position there."""
+    window.update_idletasks()
+    if window.state() == "iconic":
+        window.deiconify()
+    zoomed = window.state() == "zoomed"
+    try:
+        hwnd = int(window.frame(), 16)
+        frame = _frame(hwnd)
+        # Maximized frames extend a few pixels beyond their display. Only restore
+        # when we actually need to transfer one to another monitor.
+        if zoomed and (work.left <= (frame.left + frame.right) // 2 < work.right
+                       and work.top <= (frame.top + frame.bottom) // 2 < work.bottom):
+            window.lift()
+            return
+        if zoomed:
+            window.state("normal")
+            window.update_idletasks()
+            frame = _frame(hwnd)
+        inside = (work.left <= frame.left and frame.right <= work.right
+                  and work.top <= frame.top and frame.bottom <= work.bottom)
+        if window.state() == "withdrawn" or not inside:
+            gap_x = work.right - work.left - (frame.right - frame.left)
+            gap_y = work.bottom - work.top - (frame.bottom - frame.top)
+            if (gap_x < 0 or gap_y < 0) and all(window.resizable()):
+                width = max(1, window.winfo_width() + min(0, gap_x))
+                height = max(1, window.winfo_height() + min(0, gap_y))
+                minimum = window.minsize()
+                window.minsize(min(width, minimum[0]), min(height, minimum[1]))
+                window.geometry(f"{width}x{height}")
+                window.update_idletasks()
+            _move(hwnd, work.left + max(0, gap_x // 2), work.top + max(0, gap_y // 2))
+        if zoomed:
+            window.state("zoomed")
+    except OSError:
+        logging.getLogger("callcapture").exception("Could not position the window")
+    window.deiconify()
+    window.lift()
 
 
 class Instance:
@@ -235,6 +346,22 @@ def known_folder(folder_id):
 def documents():
     # FOLDERID_Documents also follows a user-selected or redirected Documents folder.
     return known_folder("FDD39AD0-238F-46AF-ADB4-6C85480369C7")
+
+
+def show_in_folder(path):
+    """Select one file in Explorer without launching its associated application."""
+    parse = shell.SHParseDisplayName
+    parse.argtypes = (wintypes.LPCWSTR, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p),
+                      wintypes.DWORD, ctypes.c_void_p)
+    select = shell.SHOpenFolderAndSelectItems
+    select.argtypes = (ctypes.c_void_p, wintypes.UINT, ctypes.c_void_p, wintypes.DWORD)
+    with _shell_apartment():
+        item = ctypes.c_void_p()
+        parse(str(path), None, ctypes.byref(item), 0, None)
+        try:
+            select(item, 0, None, 0)
+        finally:
+            ctypes.windll.ole32.CoTaskMemFree(item)
 
 
 def _startup(home, data=None, operation="query"):

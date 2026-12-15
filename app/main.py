@@ -14,7 +14,8 @@ import uuid
 from runtime import Archive, read_json, send_action, validate_location, write_json
 from storage import Retention
 from soundcheck import SoundCheck
-from windows import bind_taskbar_relaunch, documents, Hotkeys, Instance, parse_hotkeys, set_app_identity
+from windows import (bind_taskbar_relaunch, display_work_area, documents, Hotkeys, Instance, parse_hotkeys,
+                     set_app_identity, show_dialog)
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from capture import backend
@@ -89,7 +90,7 @@ class Controller:
         self.hotkeys = None
         self.no_hotkeys = options.no_hotkeys
         self.explicit_keys = bool(options.hotkeys) or options.no_hotkeys
-        self.panel = Panel(window, self.ui_action, self.mode, self.keys)
+        self.panel = Panel(window, self.ui_action, self.mode, self.keys, self.settings.get("display", ""))
         if options.no_hotkeys:
             self.panel.shortcut_locked = True
             self.panel.toggle_keys.configure(state="disabled")
@@ -176,6 +177,14 @@ class Controller:
             raise
         self.settings.update(changes)
         self.panel.set_keynames(self.keys)
+        if "display" in changes:
+            self.panel.display = changes["display"]
+            if self.window.state() == "normal":
+                self.panel.place()
+                if self.panel.expanded:
+                    self.panel.settings_view.fit()
+            if self.history and self.history.window and self.history.window.state() in ("normal", "zoomed"):
+                show_dialog(self.history.window, display_work_area(self.panel.display))
 
     def action_context(self):
         rec = self.recorder
@@ -422,7 +431,7 @@ class Controller:
             from storage_ui import show_storage
             from options import show_options
             show_storage(self.window, self.retention, self.recorder.bitrate,
-                         settings=lambda: show_options(self, recording=True))
+                         settings=lambda: show_options(self, recording=True), display=self.panel.display)
         elif action in ("options", "guide"):
             from options import show_options, show_guide
             if action == "guide":
@@ -434,7 +443,7 @@ class Controller:
             if self.history is None:
                 self.history = History(self.window, self.archive, self.require_idle, self.recorder.in_call)
             self.check.stop_playback()
-            self.history.show()
+            self.history.show(self.panel.display)
         elif action in ("recordings", "transcripts"):
             os.startfile(getattr(self.archive, action))
         elif action == "retry":

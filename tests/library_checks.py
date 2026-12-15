@@ -318,6 +318,88 @@ class LibraryTests(unittest.TestCase):
         self.assertFalse(view.query.get())
         self.assertEqual(self.target.read_bytes(), original)
 
+    def test_step_through_filtered_calls_and_show_selected_file(self):
+        import tkinter as tk
+        import history
+
+        text_only = self.texts / "Call-07-50-00.txt"
+        text_only.write_text("second match for Café", encoding="utf-8")
+        (self.texts / "Call-09-00-00.txt").write_text("unrelated call", encoding="utf-8")
+        (self.texts / "Call-06-00-00.txt").write_text("third match for Café", encoding="utf-8")
+        root = tk.Tk()
+        root.withdraw()
+        self.addCleanup(root.destroy)
+        self.enterContext(patch("history.duration", return_value=5))
+        reveal = self.enterContext(patch("history.show_in_folder"))
+        playback = self.enterContext(patch("history.Playback"))
+        view = history.History(root, self.archive, Mock())
+        self.addCleanup(view.close)
+        view.show()
+        view.query.set("Café")
+
+        def until(condition):
+            deadline = time.monotonic() + 6
+            while not condition() and time.monotonic() < deadline:
+                root.update()
+                time.sleep(.015)
+            self.assertTrue(condition())
+            root.update()
+
+        until(lambda: len(view.calls) == 3 and view.hits)
+        self.assertEqual(view.selected.key, self.key)
+        self.assertTrue(view.reveal.winfo_viewable())
+        view.reveal.invoke()
+        reveal.assert_called_once_with(self.audio)
+        for widget in (view.listing, view.text, view.search_box):
+            widget.focus_force()
+            root.update()
+            widget.event_generate("<Alt-Down>")
+            root.update()
+            self.assertEqual(view.selected.transcript, text_only)
+            widget.event_generate("<Alt-Up>")
+            root.update()
+            self.assertEqual(view.selected.key, self.key)
+        view.search_box.event_generate("<Alt-Down>")
+        until(lambda: view.selected.transcript == text_only and view.hits)
+        self.assertEqual(view.listing.selection(), (view.selected.key,))
+        self.assertEqual(view.query.get(), "Café")
+        view.reveal.invoke()
+        reveal.assert_called_with(text_only)
+        text_only.unlink()
+        view.reveal.invoke()
+        self.assertEqual(reveal.call_count, 2)
+        self.assertIn("Refresh", view.note["text"])
+        view.focus_search()
+        root.update()
+        view.search_box.event_generate("<Alt-Up>")
+        until(lambda: view.selected.key == self.key)
+        view.search_box.event_generate("<Alt-Up>")
+        root.update()
+        self.assertEqual(view.selected.key, self.key)
+        view.query.set("no results")
+        until(lambda: view.selected is None)
+        view.step_call(1)
+        view.reveal_call()
+        self.assertEqual(reveal.call_count, 2)
+        playback.assert_not_called()
+
+    def test_explorer_receives_the_exact_selected_file(self):
+        import windows
+
+        sample = self.folder / "Café, one & two.mkv"
+        sample.touch()
+        selected = []
+
+        def inspect_selection(item, count, children, flags):
+            name = ctypes.create_unicode_buffer(32768)
+            self.assertTrue(ctypes.windll.shell32.SHGetPathFromIDListW(item, name))
+            selected.append((Path(name.value), count, children, flags))
+
+        # Let Windows resolve a real synthetic file. Intercept the call that opens Explorer.
+        with patch.object(windows.shell, "SHOpenFolderAndSelectItems", side_effect=inspect_selection):
+            windows.show_in_folder(sample)
+        self.assertEqual(selected, [(sample, 0, None, 0)])
+
     def test_casefolded_search_highlights_original_transcript_spans(self):
         import tkinter as tk
         import history

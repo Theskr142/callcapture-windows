@@ -10,15 +10,18 @@ from runtime import validate_location
 from updates import check_for_updates
 from speech import LANGUAGES, multilingual_ready, model_path, validate
 from version import VERSION
-from windows import startup_enabled, set_startup
+from windows import display_choices, display_work_area, show_dialog, startup_enabled, set_startup
 
 
 def _window(app, name, title):
+    work = display_work_area(app.panel.display)
     existing = getattr(app, name, None)
     if existing and existing.winfo_exists():
-        existing.lift()
+        show_dialog(existing, work)
         return None
     dialog = tk.Toplevel(app.window)
+    dialog.withdraw()
+    dialog.work = work
     theme.configure(dialog)
     setattr(app, name, dialog)
     dialog.title(title)
@@ -35,7 +38,7 @@ def show_guide(app):
     title.pack(fill="x")
     buttons = ttk.Frame(dialog, padding=(18, 12))
     buttons.pack(side="bottom", fill="x")
-    view = theme.ScrollBody(dialog, lambda: dialog.winfo_screenheight() - 110 -
+    view = theme.ScrollBody(dialog, lambda: dialog.work.bottom - dialog.work.top - 68 -
                             title.winfo_reqheight() - buttons.winfo_reqheight())
     view.pack(fill="both", expand=True)
     content = view.body
@@ -66,10 +69,12 @@ def show_guide(app):
     ttk.Button(buttons, text="Choose audio sources", style="Start.TButton",
                command=lambda: finish(True)).pack(side="right")
     ttk.Button(buttons, text="Later", command=lambda: finish(False)).pack(side="left")
+    show_dialog(dialog, dialog.work)
 
 
 def _page(tabs, name):
-    page = theme.ScrollBody(tabs, lambda: tabs.winfo_screenheight() - 152 - theme.px(tabs, 158))
+    work = tabs.winfo_toplevel().work
+    page = theme.ScrollBody(tabs, lambda: work.bottom - work.top - 110 - theme.px(tabs, 158))
     page.body.configure(padx=18, pady=14)
     tabs.add(page, text=name)
     return page
@@ -224,6 +229,17 @@ def show_options(app, recording=False):
     tabs.pack(fill="both", expand=True)
     tabs.enable_traversal()
     general = _page(tabs, "General").body
+    _heading(general, "settings", "Open CallCapture on")
+    displays = display_choices()
+    current = app.panel.display
+    if current not in displays:
+        displays[current] = "Saved display (disconnected)"
+    app.display_choice = ttk.Combobox(general, values=list(displays.values()), state="readonly")
+    app.display_choice.current(list(displays).index(current))
+    app.display_choice.pack(fill="x", pady=(4, 0))
+    _hint(general, "The recorder and Recent calls use this display. If it’s disconnected, they open on "
+          "your primary display until it returns.")
+    ttk.Separator(general).pack(fill="x", pady=(4, 12))
     _heading(general, "keyboard", "Keyboard shortcuts")
     enabled = tk.BooleanVar(dialog, value=app.panel.keys.get())
     app.shortcut_choice = ttk.Checkbutton(general, text="Enable global shortcuts", variable=enabled,
@@ -312,6 +328,11 @@ def show_options(app, recording=False):
             # the previous pair was enabled in the saved preferences.
             changes = {} if app.explicit_keys else {
                 "keys": ",".join(k.get() for k in keys), "hotkeys": enabled.get()}
+            display = list(displays)[app.display_choice.current()]
+            # The sign-in shortcut can fail after preferences are saved. Compare
+            # against the active choice on a retry in this same window.
+            if display != app.panel.display:
+                changes["display"] = display
             changes.update(speech_changes())
             changes.update(recording_changes())
             app.save_options(changes)
@@ -327,3 +348,4 @@ def show_options(app, recording=False):
     app.save_button = ttk.Button(footer, text="Save changes", command=save, style="Start.TButton")
     app.save_button.pack(side="right")
     ttk.Button(footer, text="Cancel", command=dialog.destroy).pack(side="right", padx=8)
+    show_dialog(dialog, dialog.work)
