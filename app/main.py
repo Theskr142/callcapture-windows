@@ -244,7 +244,7 @@ class Controller:
     def require_idle(self):
         rec = self.recorder
         if rec.pending or rec.quitting or (rec.phase != "idle" and not rec.phase.startswith("error:")):
-            raise ActionUnavailable("Wait for the recorder to be ready before continuing.")
+            raise ActionUnavailable("Try again when the recorder is ready.")
 
     def can_clean(self):
         rec = self.recorder

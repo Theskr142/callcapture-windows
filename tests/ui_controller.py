@@ -1254,6 +1254,18 @@ class RecorderWindowTests(unittest.TestCase):
     def test_repeated_rejected_app_restores_actual_input(self):
         self.rejected_choice("app", "app")
 
+    def test_source_change_during_call_keeps_scope_and_reports_when_to_retry(self):
+        self.all_sources("app")
+        self.write("levels", "-1200 -1600 app")
+        self.record()
+        before = self.prefs.read_bytes()
+        with self.assertRaisesRegex(ValueError, "when the recorder is ready"):
+            self.app.dispatch("mode-system")
+        self.assertEqual(self.app.mode, "app")
+        self.assertEqual(self.app.state()["mode"], "app")
+        self.assertEqual(self.prefs.read_bytes(), before)
+        self.assertIsNone(self.rec.pending)
+
     def test_source_preferences_write_failure_keeps_previous_choice(self):
         from runtime import read_json
 
