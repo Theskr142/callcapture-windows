@@ -1,8 +1,23 @@
+<a href="https://theskr142.github.io/#callcapture"><img align="right" src="https://theskr142.github.io/assets/call-logo.png" width="56" alt="CallCapture for Windows project page"></a>
+
 # CallCapture for Windows
 
 Choose a microphone and a running call app, record both sides on separate tracks, and save a timestamped transcript on your PC. A ten-second sound check lets you hear your choices before recording. You can also capture computer playback or use the microphone alone.
 
 [Download CallCapture 0.7.0 for Windows x64](https://github.com/Theskr142/callcapture-windows/releases/download/v0.7.0/CallCapture-for-Windows-0.7.0-x64.zip) · [SHA-256 checksum](https://github.com/Theskr142/callcapture-windows/releases/download/v0.7.0/CallCapture-for-Windows-0.7.0-x64.zip.sha256)
+
+[Watch the 15-second walkthrough](https://theskr142.github.io/#callcapture) · [Jump to installation](#install)
+
+<a href="https://theskr142.github.io/#callcapture"><img src="https://theskr142.github.io/assets/call-poster.png" width="760" alt="Illustrated CallCapture recorder with microphone and app audio meters active."></a>
+
+<details>
+<summary>View the animated example here</summary>
+
+<img src="https://theskr142.github.io/assets/call.gif" width="760" alt="Sound check, recording, save confirmation and a search for Friday in a fictional call.">
+
+I used a fictional call and shortened the timing. Always get permission from everyone before a recording or sound check.
+
+</details>
 
 ## Install
 
