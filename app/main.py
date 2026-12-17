@@ -27,6 +27,18 @@ ACTIONS = ("status", "show", "start", "save", "discard", "retry", "quit", "mode-
            "sound-check", "play-check", "discard-check")
 DISCARD_TOO_LATE = "Discard failed. The call was already saved. Check Recent calls."
 DISCARD_UNCONFIRMED = "Discard unconfirmed. This call may have been saved. Check the recording folder."
+# Seconds a Save or Discard may stay delayed before OBS is replaced. OBS marks
+# a stop as delayed after twelve seconds, and a healthy stop takes under one.
+STOP_GRACE = 5
+RECORDER_STALLED = "Windows stopped the recorder from writing audio."
+IDLE_RESTART = "Recorder restarted. " + RECORDER_STALLED
+RESTARTING = "Recording paused. " + RECORDER_STALLED + " Restarting the recorder."
+FINISHING = "Finishing this call. " + RECORDER_STALLED + " Restarting the recorder."
+NOT_RECORDED = "This call was not recorded. " + RECORDER_STALLED + " The recorder has been restarted."
+SAVED_AFTER_RESTART = "Saved after restarting the recorder. The end of this call may be missing."
+CHECK_STOPPED = "Sound check stopped. The recorder was restarted. Run the check again."
+RESTART_FAILED = "The recorder could not restart. Use More → Reconnect recorder."
+CANNOT_RECORD = "CallCapture cannot record. OBS is not writing audio. Restart Windows, then try again."
 
 
 def valid_action(action):
@@ -77,12 +89,18 @@ class Controller:
         self.hide_after_finish = None
         self.saved_seconds = 0
         self.confirm_until = None
+        self.hide_after_confirm = False
         self.save_unconfirmed = False
         self.interrupted_calls = set()
         self.discard_request = None
         self.closing_discards = set()
         self.previous_discard = None
         self.reported_warning = ""
+        self.recovery = None
+        self.delayed_since = None
+        self.restarts = []
+        self.resumed_at = None
+        self.restart_after = 0
         try:
             self.keys = options.hotkeys or parse_hotkeys(str(self.settings.get("keys", "F5,F4")))
         except ValueError:
@@ -147,7 +165,11 @@ class Controller:
                                                                "Transcript needs review", "Recording needs review",
                                                                "Stop unconfirmed.", "Discard unconfirmed.",
                                                                "Stop failed.", "Discard failed.",
-                                                               "Transcription failed", "Transcription could not")):
+                                                               "Transcription failed", "Transcription could not",
+                                                               "Recording paused.", "Recording restarted",
+                                                               "This call was not recorded.",
+                                                               "Saved after restarting",
+                                                               "CallCapture cannot record.")):
                 try:
                     tray.icon.notify(text, "CallCapture")
                 except OSError:
@@ -236,6 +258,153 @@ class Controller:
         self.recorder.dismiss_error()
         self.clear_capture_error()
 
+    def restart_recorder(self, intent=None):
+        """Replace an OBS that cannot write or finish a recording, then finish what was asked."""
+        rec = self.recorder
+        now = time.monotonic()
+        if now < self.restart_after:
+            return
+        self.restart_after = now + 10
+        if intent is None:
+            command = rec.pending[0] if rec.pending else None
+            if rec.checking:
+                intent = "check"
+            elif command == "stop" or rec.phase in ("stopping", "save delayed"):
+                intent = "save"
+            elif command in ("discard", "discard-check") or rec.phase in ("discarding", "discard delayed"):
+                intent = "discard"
+            elif rec.phase in ("starting", "recording"):
+                intent = "resume"
+            else:
+                intent = "idle"
+        self.restarts = [moment for moment in self.restarts if now - moment < 600]
+        if intent == "resume" and self.resumed_at is not None and now - self.resumed_at < 120:
+            intent = "give up"  # The replacement OBS could not write either.
+        elif intent == "idle" and len(self.restarts) >= 3:
+            if self.capture_error != CANNOT_RECORD:
+                self.capture_failed(CANNOT_RECORD)
+            return
+        orphans = set()
+        if intent in ("resume", "save", "give up"):
+            try:
+                # The part OBS wrote before it stopped, if any. Its writer
+                # closes that file once OBS is gone.
+                orphans = self.archive.unconfirmed_calls()
+            except OSError:
+                log.warning("Cannot identify the unfinished recording", exc_info=True)
+        began = rec.started
+        try:
+            rec.restart()
+        except (OSError, ValueError) as error:
+            self.capture_failed(str(error))
+            return
+        self.restarts.append(now)
+        self.delayed_since = None
+        self.hide_after_finish = self.confirm_until = None
+        self.recovery = {"intent": intent, "orphans": orphans, "found": bool(orphans), "began": began,
+                         "mode": self.mode, "deadline": now + 60, "next_try": 0, "resumed": False,
+                         "saved": False}
+        if intent == "idle":
+            self.notice(IDLE_RESTART)
+        elif intent == "check":
+            self.saw_check = self.discarding_check = False
+            self.check.failed()
+            self.capture_failed(CHECK_STOPPED)
+        elif intent == "give up":
+            self.capture_failed(CANNOT_RECORD)
+        elif intent != "discard":
+            self.capture_failed(RESTARTING if intent == "resume" else FINISHING)
+
+    def during_restart(self, action):
+        """Apply a recording command that arrives while OBS is being replaced."""
+        recovery = self.recovery
+        intent = recovery["intent"]
+        if recovery["resumed"]:
+            return False
+        if intent == "resume":
+            if action in ("toggle", "save"):
+                recovery["intent"] = "save"  # The call ended during the restart.
+                self.capture_failed(FINISHING)
+            elif action == "discard":
+                recovery["intent"] = "discard"
+                for source in recovery["orphans"]:
+                    try:
+                        source.with_suffix(".mkv.discard").write_text("CallCapture F4 discard\n", encoding="utf-8")
+                    except OSError:
+                        log.warning("Cannot mark the earlier part for discard", exc_info=True)
+                recovery["orphans"] = set()
+                self.archive.next_scan = 0
+                self.clear_capture_error()
+            return action in ("toggle", "save", "discard", "start")
+        if intent == "idle" and action in ("toggle", "start"):
+            # Record as soon as the replacement recorder is ready.
+            recovery.update(intent="resume", began=time.time(), deadline=time.monotonic() + 60)
+            self.capture_failed(RESTARTING)
+            return True
+        return False
+
+    def save_earlier_part(self, recovery, now, expired):
+        # The file writer outlives OBS just long enough to close what it received.
+        if recovery["orphans"] and now >= recovery["next_try"]:
+            recovery["next_try"] = now + 1
+            for source in sorted(recovery["orphans"]):
+                try:
+                    self.archive.recover(source, recovery["mode"])
+                except OSError:
+                    continue  # Still open. Try again.
+                except (RuntimeError, ValueError):
+                    log.warning("Cannot save the earlier part of the call", exc_info=True)
+                    recovery["orphans"].discard(source)
+                    self.flag_interruption(require_file=True)
+                else:
+                    recovery["orphans"].discard(source)
+                    recovery["saved"] = True
+        if recovery["orphans"] and expired:
+            recovery["orphans"] = set()
+            self.flag_interruption(require_file=True)
+
+    def settle_recovery(self):
+        recovery = self.recovery
+        if recovery is None:
+            return
+        rec = self.recorder
+        now = time.monotonic()
+        expired = now > recovery["deadline"]
+        self.save_earlier_part(recovery, now, expired)
+        booted = rec.phase == "idle" and not rec.pending
+        if not recovery["resumed"] and not booted:
+            if rec.phase == "offline" or expired:
+                self.recovery = None
+                self.capture_failed(RESTART_FAILED)
+            return
+        if recovery["intent"] == "resume" and not recovery["resumed"]:
+            recovery["resumed"] = True  # Let this Start through during_restart().
+            try:
+                self.dispatch("start")
+            except (OSError, RuntimeError, ValueError) as error:
+                recovery["resumed"] = False
+                if isinstance(error, ActionUnavailable) and not expired:
+                    return  # The new OBS has not listed its sources yet.
+                self.recovery = None
+                self.capture_failed(f"Recording could not restart. {error}")
+                return
+            self.resumed_at = now
+            if recovery["found"]:
+                text = "Recording restarted in a new file. A few seconds of this call are missing."
+            elif recovery["began"] is not None:
+                lost = max(1, round(time.time() - recovery["began"]))
+                text = f"Recording restarted. The first {lost} seconds of this call were not recorded."
+            else:
+                text = "Recording restarted after the recorder was replaced."
+            self.capture_failed(text)
+        if recovery["orphans"]:
+            return
+        self.recovery = None
+        if recovery["intent"] == "save":
+            self.capture_failed(SAVED_AFTER_RESTART if recovery["saved"] else NOT_RECORDED)
+        elif self.capture_error in (RESTARTING, FINISHING):
+            self.clear_capture_error()
+
     def ui_action(self, action):
         try:
             self.dispatch(action)
@@ -313,6 +482,10 @@ class Controller:
         if action in ("toggle", "start", "save", "discard", "discard-check", "sound-check"):
             rec = self.recorder
             rec.tick(self.mode)
+            if rec.stalled and self.recovery is None:
+                self.restart_recorder()
+            if self.recovery is not None and self.during_restart(action):
+                return
             self.observe_discard()
             ready = rec.phase == "idle" or rec.phase.startswith("error:")
             if action == "toggle":
@@ -373,6 +546,9 @@ class Controller:
             if action == "discard" and not ready and not self.discard_request:
                 request = self.archive.before_discard(live=rec.phase != "starting")
             self.recorder.dispatch(action, self.mode)
+            if action in ("start", "save", "discard"):
+                # Only the call that was resumed counts as a repeated failure.
+                self.resumed_at = None
             if request:
                 self.discard_request = request
                 self.closing_discards = set()
@@ -388,8 +564,14 @@ class Controller:
             if action == "start":
                 self.save_unconfirmed = False
                 self.interrupted_calls = set()
-            if action in ("discard", "discard-check"):
-                # Discard can supersede a delayed Save, even from the panel.
+            if action == "discard":
+                # Discard can supersede a delayed Save. Like Save, every call
+                # discard (F4, the tray, the panel or another program's request)
+                # shows its progress and hides once confirmed.
+                self.hide_after_finish = action
+                self.panel.show(activate=False)
+            elif action == "discard-check":
+                # Keep the panel for another sound check unless F4 asked.
                 self.hide_after_finish = action if shortcut else None
             elif shortcut and action == "save" and rec.checking:
                 self.hide_after_finish = "save-check"
@@ -585,7 +767,7 @@ class Controller:
         if self.confirm_until is not None:
             if time.monotonic() >= self.confirm_until:
                 self.confirm_until = None
-                if self.recorder.phase == "idle" and not self.panel.expanded:
+                if self.hide_after_confirm and self.recorder.phase == "idle" and not self.panel.expanded:
                     self.hide()
             return
         if action is None:
@@ -601,8 +783,16 @@ class Controller:
             return
         self.hide_after_finish = None
         if action == "save":
+            # A late Discard still reports "already saved" for three seconds.
+            # Hide a clean save at once. A save that needs review stays visible
+            # until then, as does a panel with Settings open.
             self.confirm_until = time.monotonic() + 3
+            self.hide_after_confirm = bool(rec.save_review or self.capture_error or self.panel.expanded)
+            if not self.hide_after_confirm:
+                self.hide()
             return
+        if action == "discard" and self.panel.expanded:
+            return  # Settings was opened while the discard finished.
         if action == "discard-check" and self.check.can_discard:
             return
         if action == "save-check" and (not self.check.sample or self.check.cleanup_pending):
@@ -618,9 +808,17 @@ class Controller:
         self.idle_refresh_at = 0
         try:
             self.recorder.tick(self.mode)
-            self.observe_discard()
             now = time.monotonic()
             rec = self.recorder
+            if rec.phase in ("save delayed", "discard delayed"):
+                self.delayed_since = self.delayed_since or now
+            else:
+                self.delayed_since = None
+            if self.recovery is None and not rec.quitting and (rec.stalled or (
+                    self.delayed_since is not None and now - self.delayed_since >= STOP_GRACE)):
+                self.restart_recorder()
+            self.settle_recovery()
+            self.observe_discard()
             if rec.interrupted and not self.save_unconfirmed:
                 self.flag_interruption()
                 self.panel.show(activate=False)

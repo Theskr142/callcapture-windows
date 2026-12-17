@@ -169,6 +169,30 @@ def running(obs_root):
     return result.returncode == 10
 
 
+def stop(obs_root):
+    """End only this exact binary in the caller's logon session.
+
+    For a recorder that can no longer write or finish a recording. Its file
+    writer is a separate process and still closes any open recording.
+    """
+    executable = (Path(obs_root).resolve() / "bin/64bit/obs64.exe")
+    end = (
+        "$ErrorActionPreference='Stop'\n"
+        "$session=(Get-Process -Id $PID).SessionId\n"
+        "$found=@(Get-Process -Name obs64 -ErrorAction SilentlyContinue | Where-Object { "
+        "$_.SessionId -eq $session -and $_.Path -eq $env:CALLCAPTURE_OBS_BINARY })\n"
+        "foreach ($process in $found) { Stop-Process -InputObject $process -Force; "
+        "if (!$process.WaitForExit(5000)) { exit 11 } }\n"
+        "exit 0"
+    )
+    env = os.environ.copy()
+    env["CALLCAPTURE_OBS_BINARY"] = str(executable)
+    result = subprocess.run(["powershell.exe", "-NoProfile", "-NonInteractive", "-Command", end],
+                            env=env, capture_output=True, timeout=20, creationflags=subprocess.CREATE_NO_WINDOW)
+    if result.returncode != 0:
+        raise OSError("Could not close the dedicated OBS instance.")
+
+
 def launch(obs_root, state_root):
     exe = _dedicated(obs_root, state_root)
     return subprocess.Popen([str(exe), "--portable", "--multi", "--minimize-to-tray",

@@ -374,7 +374,8 @@ class InstalledPanel:
         self.press(1)
         self.phase("idle")
         saved = self.status()
-        assert saved["panel_visible"] and saved["saved_seconds"] >= 10, saved
+        # A clean save hides at once. A save that needs review stays visible to show why.
+        assert saved["saved_seconds"] >= 10 and saved["panel_visible"] == bool(saved["save_review"]), saved
         expect_inputs_off(self)
         if back_to_back:
             return

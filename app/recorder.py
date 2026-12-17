@@ -2,6 +2,7 @@
 
 import logging
 import shutil
+import subprocess
 import time
 from pathlib import Path
 
@@ -68,6 +69,7 @@ class Recorder:
         self.active_path = self.home / "active.json"
         self.booted = time.monotonic()
         self.cleanup_pending = True
+        self.stalled = False
 
     def in_call(self):
         return self.phase in LIVE and not self.checking
@@ -113,12 +115,41 @@ class Recorder:
             self.dismissed_error = None
             self.reported = None
             self.started = None
+            self.stalled = False
             self.booted = time.monotonic()
         except Exception as error:
             log.exception("Could not connect to dedicated OBS")
             self.phase = "offline"
             self.bound = False
             self.notice(str(error))
+
+    def restart(self):
+        """Replace a dedicated OBS that can no longer write or finish a recording.
+
+        OBS cannot rebuild a lost graphics device while hidden, and a recording
+        without video packets never stops. The separate file writer still
+        closes whatever reached it. The caller decides what happens to that file.
+        """
+        if self.quitting:
+            raise ValueError("CallCapture is closing.")
+        try:
+            if self.process is not None and self.process.poll() is None:
+                self.process.kill()
+                self.process.wait(timeout=5)
+            else:
+                backend.stop(self.obs_root)
+        except subprocess.SubprocessError as error:
+            raise OSError("Could not close the dedicated OBS instance.") from error
+        self.process = None
+        self.stalled = False
+        # This is a deliberate replacement, not an interruption to review.
+        self.started = self.meter_mode = None
+        self.checking = self.live_before_dropout = False
+        self.levels = (None, None)
+        self.heard_at = [None, None]
+        self.warning = ""
+        self.attach()
+        return self.bound
 
     def message(self, command, mode):
         token = str(time.time_ns())
@@ -354,6 +385,10 @@ class Recorder:
                 self.interrupted = True
             self.notice(reported.removeprefix("error:").strip())
         self.phase = reported
+        if self.fresh("obs.health") == "stalled":
+            # Nothing is reaching the recording file, or OBS lost its graphics
+            # device while idle. Only a new OBS process recovers from either.
+            self.stalled = True
         if reported in ("starting", "recording", "stopping", "discarding"):
             purpose = self.fresh("obs.purpose")
             if purpose in ("check", "recording"):

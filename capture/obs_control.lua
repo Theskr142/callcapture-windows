@@ -25,6 +25,11 @@ local start_error
 local last_mic_stamp
 local last_mic_data = 0
 local waiting_for_live_audio = false
+local stalled = false
+local device_lost = false
+local device_seen = false
+local last_frames
+local quiet_checks = 0
 
 local function write(path, text)
     return meters.cc_write(path, text, #text) ~= 0
@@ -150,10 +155,46 @@ local function update_levels()
     write(control .. "obs.levels", string.format("%d %d %s\n", mic, meters.meter_peak(1), recording_mode))
 end
 
+-- OBS can report an active recording while nothing reaches the file, for
+-- example after Windows replaces the graphics driver. Audio is written beside
+-- the video packets, so a recording without new ones is not being saved. Count
+-- timer checks, not seconds, so a sleeping computer is not mistaken for this.
+local function watch_output()
+    if not live or stopping or stalled then return end
+    local output = obs.obs_frontend_get_recording_output()
+    if not output then return end
+    local frames = obs.obs_output_get_total_frames(output)
+    obs.obs_output_release(output)
+    if frames ~= last_frames then
+        last_frames, quiet_checks = frames, 0
+    else
+        quiet_checks = quiet_checks + 1
+        if quiet_checks >= 12 then stalled = true end
+    end
+end
+
+-- A hidden OBS never notices that Windows removed its graphics device. Ask for
+-- a one-pixel surface while idle. A refusal after an earlier success means the
+-- next recording would write nothing, and only a new OBS process recovers.
+local function probe_device()
+    obs.obs_enter_graphics()
+    local surface = obs.gs_stagesurface_create(1, 1, obs.GS_RGBA)
+    if surface then obs.gs_stagesurface_destroy(surface) end
+    obs.obs_leave_graphics()
+    if surface then
+        device_seen = true
+    elseif device_seen then
+        device_lost = true
+    end
+end
+
 local function status()
     write(control .. "obs.status", phase .. "\n")
     write(control .. "obs.purpose", (check and "check" or "recording") .. "\n")
-    write(control .. "obs.health", ((preparing or live or requested) and health() or "unknown") .. "\n")
+    local state = "unknown"
+    if stalled or device_lost then state = "stalled"
+    elseif preparing or live or requested then state = health() end
+    write(control .. "obs.health", state .. "\n")
 end
 
 local function clear_sources()
@@ -257,6 +298,7 @@ local function reset_session()
     stop_since, session_path, start_error, last_mic_stamp = nil, nil, nil, nil
     waiting_for_live_audio = false
     check, check_started, check_finished = false, nil, nil
+    stalled, last_frames, quiet_checks = false, nil, 0
     previous_path = obs.obs_frontend_get_last_recording()
     started_at = os.time()
 end
@@ -383,7 +425,11 @@ local function poll()
             stop_since = nil
         end
     end
-    if ticks % 4 == 0 then status() end
+    if ticks % 4 == 0 then
+        watch_output()
+        if phase == "idle" and not preparing and not requested and ticks % 240 == 80 then probe_device() end
+        status()
+    end
     local command_path = control .. "obs.command"
     local buffer = ffi.new("char[8192]")
     local size = meters.cc_read(command_path, buffer, 8192)

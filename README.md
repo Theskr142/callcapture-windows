@@ -4,7 +4,7 @@
 
 Choose a microphone and a running call app, record both sides on separate tracks, and save a timestamped transcript on your PC. A ten-second sound check lets you hear your choices before recording. You can also capture computer playback or use the microphone alone.
 
-[Download CallCapture 0.7.2 for Windows x64](https://github.com/Theskr142/callcapture-windows/releases/download/v0.7.2/CallCapture-for-Windows-0.7.2-x64.zip) · [SHA-256 checksum](https://github.com/Theskr142/callcapture-windows/releases/download/v0.7.2/CallCapture-for-Windows-0.7.2-x64.zip.sha256)
+[Download CallCapture 0.7.4 for Windows x64](https://github.com/Theskr142/callcapture-windows/releases/download/v0.7.4/CallCapture-for-Windows-0.7.4-x64.zip) · [SHA-256 checksum](https://github.com/Theskr142/callcapture-windows/releases/download/v0.7.4/CallCapture-for-Windows-0.7.4-x64.zip.sha256)
 
 [Watch the 15-second walkthrough](https://theskr142.github.io/#callcapture) · [Jump to installation](#install)
 
@@ -22,7 +22,7 @@ I used a fictional call and shortened the timing. Always get permission from eve
 ## Install
 
 1. Use **Windows 11 x64** or **Windows 10 x64 22H2**, a Direct3D 11-capable graphics adapter, a working Windows audio input and at least 2 GiB of free space for setup. Leave additional space for calls. Install **64-bit Python 3.12** with Tcl/Tk, pip and the Windows launcher. Keep that Python installation available. If setup reports a missing Visual C++ runtime, install the Microsoft x64 redistributable. [Python for Windows](https://www.python.org/downloads/windows/) · [Microsoft Visual C++ x64 runtime](https://aka.ms/vs/17/release/vc_redist.x64.exe)
-2. Download the Windows x64 ZIP and its matching SHA-256 file above. In PowerShell, run `Get-FileHash .\CallCapture-for-Windows-0.7.2-x64.zip` and compare its hash with the checksum file. Use **Extract All**.
+2. Download the Windows x64 ZIP and its matching SHA-256 file above. In PowerShell, run `Get-FileHash .\CallCapture-for-Windows-0.7.4-x64.zip` and compare its hash with the checksum file. Use **Extract All**.
 3. Open the extracted folder and double-click **Setup.cmd**. Choose whether you want a Start menu shortcut, then select **Download and install**. Setup fetches a dedicated portable OBS Studio, hash-checked Python packages and an English speech model. The per-user install goes in `%LOCALAPPDATA%\CallCapture for Windows`. The release is unsigned.
 4. Select **Open CallCapture**. For later sessions use the Start menu shortcut or **Start CallCapture.cmd** in the installed folder. The compact recorder opens in the bottom-right corner of your primary display by default. The panel shows the timer, recording controls and two volume meters. The meters light up during a recording or sound check. **Settings** opens the source pickers, sound check, and shortcuts. **Done** returns to the small panel. Starting a call brings the compact recorder back to the corner. Closing the panel hides it in the tray.
 
@@ -52,14 +52,18 @@ Use **Sound check (10 s)** to record a short sample with the same routing as you
 
 | Control | What it does |
 | --- | --- |
-| Start / Save or **F5** | Check source availability and microphone data, then start. Wait for **Recording** and press **F5** again to save. The panel shows **Recording saved** and the call duration for three seconds, then hides. Transcription continues in the background. You can press **F5** during the confirmation to start the next call immediately. The next **F5** opens the compact panel and starts a new call. |
-| Discard or **F4** | Cancel preflight or discard the active recording. **F4** hides the panel after the discard completes. During a sound check, or while its temporary sample is available, **F4** clears that sample. |
+| Start / Save or **F5** | Check source availability and microphone data, then start. Wait for **Recording** and press **F5** again to save. The panel shows **Saving recording**, then hides as soon as the call is saved. Transcription continues in the background, and you can start the next call immediately. The next **F5** opens the compact panel and starts a new call. |
+| Discard or **F4** | Cancel preflight or discard the active recording. The panel shows **Discarding recording**, then hides once the recording is removed. During a sound check, or while its temporary sample is available, **F4** clears that sample. |
 | Global shortcuts checkbox | Opt in to F5 and F4 across apps while CallCapture is running. Turn shortcuts off to return the keys to other apps. If Windows reports a conflict, the panel buttons still work. |
 | Tray icon | A mint waveform means ready, a coral record dot means recording, an hourglass means busy, and an exclamation mark means the recorder needs attention. Hover for its status or right-click for controls. |
 
 The panel distinguishes a quiet source from a microphone, playback device or selected app that disappears. If a source disconnects during a call, check its warning. The recording continues with the available audio. You can reconnect the source or save the partial call and choose a different one. Verify the meters when audio resumes. App capture availability depends on what Windows and OBS can capture. Check the actual app and audio route before an important call.
 
-The tray icon stays available after a shortcut save or discard. Open it to change settings or run a sound check. Clicking Save also shows the three-second confirmation. Clicking Discard keeps the panel open. If saving or discarding needs attention, the panel stays visible. If a delayed Save finishes before Discard reaches the recorder, the panel warns you. The saved call stays in **Recent calls** and can still be transcribed.
+Save and Discard work the same way from the panel, the tray menu, a shortcut or an `--action` command sent to the running recorder. The tray icon stays available afterwards. Open it to change settings or run a sound check. If a saved call needs review, for example because a source disconnected, the panel shows **Recording saved** and the reason for three seconds before hiding. If saving or discarding needs attention, the panel stays visible. If a delayed Save finishes before Discard reaches the recorder, the panel warns you. The saved call stays in **Recent calls** and can still be transcribed.
+
+A graphics driver update can leave OBS showing **Recording** even though it has stopped writing the file. CallCapture checks for this while idle and during calls. If it detects a problem while idle, it restarts its own copy of OBS quietly. During a call, the panel shows **Recording paused** while CallCapture tries to resume once. A successful restart usually takes about ten seconds. Audio during that gap is lost. Look in **Recent calls** for the recovered first part and the new recording as separate entries.
+
+If Save or Discard stays delayed, CallCapture restarts the recorder. A confirmed discard still removes the recording. If a delayed Save finishes just before the restart, the panel can say **This call was not recorded** even though the file was saved. Check **Recent calls** and **Settings > More > Review interrupted recordings** before assuming the call was lost.
 
 A lost audio source or a track that was never heard can produce an amber warning on the save confirmation. Check the saved audio when prompted. A quiet caller can also trigger a reminder during a call. If OBS unexpectedly stops, review the interruption or click **Start** to explicitly begin a new call. F5 alone cannot silently dismiss that interruption.
 
